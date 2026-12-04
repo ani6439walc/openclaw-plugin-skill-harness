@@ -1,10 +1,8 @@
-import { TypeSafeClient } from "@typesafe-ai/sdk";
-import type { JsonValue as VendorJsonValue } from "@typesafe-ai/sdk";
-import type { JsonValue } from "openclaw/plugin-sdk/decisions";
+import type { TypeSafeClient } from "@typesafe-ai/sdk";
 import { evaluateSelection } from "./selection-runtime.js";
 import type { OpenClawPluginApi } from "../../api.js";
 import { logger } from "../../api.js";
-import { normalizeTypeSafeBaseUrl } from "../qmd/provider-resolver.js";
+import { evaluateTypeSafeBooleanBatch } from "./typesafe-boolean.js";
 import type {
   ResolvedSkillHarnessPluginConfig,
   RoutingLlmResult,
@@ -30,14 +28,6 @@ export type JevUnifiedRoutingParams = SelectionInput & {
   assertActive?: () => void;
 };
 
-function mutableJson(value: JsonValue): VendorJsonValue {
-  if (value === null || typeof value !== "object") return value;
-  if (Array.isArray(value)) return value.map(mutableJson);
-  return Object.fromEntries(
-    Object.entries(value).map(([key, entry]) => [key, mutableJson(entry)]),
-  );
-}
-
 /** One batch for all candidate kinds; provider errors never open a second route. */
 export async function runJevUnifiedRouting(
   params: JevUnifiedRoutingParams,
@@ -61,75 +51,14 @@ export async function runJevUnifiedRouting(
       signal,
       timeoutMs,
       assertActive: params.assertActive,
-      legacy: async () => {
-        const endpointConfig = params.config.decisionModel;
-        if (!endpointConfig?.model) {
-          logger.warn(
-            "selection unavailable route=legacy reason=not-configured",
-          );
-          return undefined;
-        }
-        signal.throwIfAborted();
-        // resolveConfig already resolved the provider prefix and credentials.
-        const endpoint = endpointConfig;
-        signal.throwIfAborted();
-        params.assertActive?.();
-        const client =
-          params.client ??
-          new TypeSafeClient({
-            apiKey: endpoint.apiKey,
-            baseURL: normalizeTypeSafeBaseUrl(endpoint.baseUrl) || undefined,
-            defaultModel: endpoint.model,
-            timeout: timeoutMs,
-            retry: { maxRetries: 0 },
-            compression: false,
-            logLevel: "off",
-          });
-        const questions = Object.fromEntries(
-          Object.entries(batch.questions).map(([key, question]) => [
-            key,
-            { ...question, type: "noul" as const },
-          ]),
-        );
-        const response: unknown = await client.systemOne(
-          {
-            state: Object.fromEntries(
-              Object.entries(batch.state).map(([key, value]) => [
-                key,
-                mutableJson(value),
-              ]),
-            ),
-            model: endpoint.model,
-            questions,
-          },
-          { signal, timeout: timeoutMs, retry: { maxRetries: 0 } },
-        );
-        if (
-          !response ||
-          typeof response !== "object" ||
-          !("answers" in response) ||
-          !response.answers ||
-          typeof response.answers !== "object" ||
-          Array.isArray(response.answers)
-        )
-          return undefined;
-        const answers: Record<
-          string,
-          { type: "boolean"; probabilityTrue: unknown }
-        > = Object.create(null);
-        for (const [key, answer] of Object.entries(response.answers)) {
-          if (
-            !answer ||
-            typeof answer !== "object" ||
-            !("type" in answer) ||
-            answer.type !== "noul" ||
-            !("noul" in answer)
-          )
-            return undefined;
-          answers[key] = { type: "boolean", probabilityTrue: answer.noul };
-        }
-        return { answers };
-      },
+      legacy: () =>
+        evaluateTypeSafeBooleanBatch({
+          batch,
+          endpoint: params.config.decisionModel,
+          client: params.client,
+          signal,
+          timeoutMs,
+        }),
     });
     signal.throwIfAborted();
     params.assertActive?.();

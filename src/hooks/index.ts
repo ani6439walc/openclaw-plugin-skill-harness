@@ -15,6 +15,7 @@ import type {
 } from "../session/index.js";
 import type { RecentTurn, ResolvedSkillHarnessPluginConfig } from "../types.js";
 import { logger } from "../../api.js";
+import { evaluateRoutingDecisionGate } from "../classification/routing-decision-gate.js";
 import {
   formatErrorDiagnostic,
   safeErrorClassification,
@@ -1707,9 +1708,12 @@ export function createHookHandlers(deps: HookDeps) {
       if (request) request.association = routing.association;
       promptExecutions.observe(routing.association);
 
+      const routingConfig = refreshedConfig.routing;
+      const { decisionGate, minTriggerChars } = routingConfig;
       if (
-        requestLength < refreshedConfig.routing.minTriggerChars ||
-        refreshedConfig.routing.skills.maxInjectedSkills === 0
+        routingConfig.skills.maxInjectedSkills === 0 ||
+        requestLength <
+          (decisionGate.enabled ? decisionGate.minChars : minTriggerChars)
       ) {
         return toPromptBuildResult(undefined, workingSetSkillsXml);
       }
@@ -1728,24 +1732,52 @@ export function createHookHandlers(deps: HookDeps) {
         request?.admissionId !== undefined
           ? promptExecutions.runRequest.bind(promptExecutions, request)
           : promptExecutions.run.bind(promptExecutions);
+      const association = routing.association;
+      const assertTurnCurrent = () => {
+        assertRequestActive();
+        if (
+          tracker.getCurrentState(association.sessionId)?.turnKey !==
+          association.turnKey
+        ) {
+          throw new Error("Skill Harness prompt turn superseded");
+        }
+      };
       const dynamicContext = await runDynamic(
-        routing.association,
-        (turnSignal) =>
-          runPromptBuildPipeline(
+        association,
+        async (turnSignal) => {
+          if (decisionGate.enabled) {
+            const startedAt = Date.now();
+            const probability = await evaluateRoutingDecisionGate({
+              api,
+              config: refreshedConfig,
+              agentId: routing.effectiveAgentId,
+              latestUserMessage,
+              messages: event.messages,
+              signal: turnSignal,
+              assertCurrent: assertTurnCurrent,
+              trackEvaluation: (evaluation) => {
+                promptExecutions.track(evaluation);
+              },
+            });
+            turnSignal.throwIfAborted();
+            assertTurnCurrent();
+            if (probability === undefined) {
+              if (requestLength < minTriggerChars) return undefined;
+            } else if (probability < decisionGate.threshold) {
+              logger.debug(
+                `routing Decision gate skipped probability=${probability} threshold=${decisionGate.threshold} durationMs=${Math.max(0, Date.now() - startedAt)}`,
+              );
+              return undefined;
+            }
+          }
+          return runPromptBuildPipeline(
             ctx,
             routing.resolvedSessionKey,
-            promptRoutingBudgetMs(refreshedConfig.routing),
+            promptRoutingBudgetMs(routingConfig, "pipeline"),
             async (ctx, assertDeadlineActive, pipelineSignal) => {
-              const association = routing.association!;
               const assertActive = () => {
                 assertDeadlineActive();
-                assertRequestActive();
-                if (
-                  tracker.getCurrentState(association.sessionId)?.turnKey !==
-                  association.turnKey
-                ) {
-                  throw new Error("Skill Harness prompt turn superseded");
-                }
+                assertTurnCurrent();
               };
               ctx = { ...ctx, hookInvocation: { assertActive } };
               assertActive();
@@ -2040,7 +2072,8 @@ export function createHookHandlers(deps: HookDeps) {
               });
             },
             turnSignal,
-          ),
+          );
+        },
       );
       assertRequestActive();
       ctx.hookInvocation?.assertActive();

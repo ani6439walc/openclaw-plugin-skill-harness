@@ -1,14 +1,20 @@
 import type { ResolvedRoutingConfig } from "../types.js";
 
 const PROMPT_OVERHEAD_MS = 1_500;
-// The public schema permits up to 60 seconds each for skill search and selection.
-export const MAX_PROMPT_HOOK_TIMEOUT_MS = 60_000 + 60_000 + PROMPT_OVERHEAD_MS;
+// The public schema permits 30 seconds for the gate and 60 each for search and selection.
+export const MAX_PROMPT_HOOK_TIMEOUT_MS =
+  30_000 + 60_000 + 60_000 + PROMPT_OVERHEAD_MS;
 
-export function promptRoutingBudgetMs(routing: ResolvedRoutingConfig): number {
+export function promptRoutingBudgetMs(
+  routing: ResolvedRoutingConfig,
+  stage: "all" | "pipeline" = "all",
+): number {
+  const hasDynamicSkills = routing.skills.maxInjectedSkills > 0;
   return (
-    (routing.skills.maxInjectedSkills > 0
-      ? routing.skills.search.timeoutMs
+    (stage === "all" && hasDynamicSkills && routing.decisionGate.enabled
+      ? routing.decisionGate.timeoutMs
       : 0) +
+    (hasDynamicSkills ? routing.skills.search.timeoutMs : 0) +
     routing.timeoutMs +
     PROMPT_OVERHEAD_MS
   );

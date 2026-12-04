@@ -72,8 +72,17 @@ export type ContextWindow = {
   assistant: { turns: number; chars: number };
 };
 
+export interface ResolvedRoutingDecisionGateConfig {
+  enabled: boolean;
+  threshold: number;
+  timeoutMs: number;
+  minChars: number;
+  contextTurns: number;
+}
+
 export type ResolvedRoutingConfig = {
   minTriggerChars: number;
+  decisionGate: ResolvedRoutingDecisionGateConfig;
   scope: ResolvedRoutingScopeConfig;
   skills: ResolvedRoutingSkillsConfig;
   timeoutMs: number;

@@ -16,6 +16,7 @@ import type {
   ResolvedQmdConfig,
   ResolvedReviewConfig,
   ResolvedRoutingConfig,
+  ResolvedRoutingDecisionGateConfig,
   ResolvedRoutingScopeConfig,
   ResolvedRoutingSkillsConfig,
   ResolvedScopeConfig,
@@ -76,8 +77,17 @@ const DEFAULT_ROUTING_SKILLS: ResolvedRoutingSkillsConfig = {
 
 const DEFAULT_SKILL_CANDIDATES = DEFAULT_ROUTING_SKILLS;
 
+const DEFAULT_DECISION_GATE: ResolvedRoutingDecisionGateConfig = {
+  enabled: false,
+  threshold: 0.5,
+  timeoutMs: 1_500,
+  minChars: 2,
+  contextTurns: 2,
+};
+
 const DEFAULT_ROUTING: ResolvedRoutingConfig = {
   minTriggerChars: 5,
+  decisionGate: DEFAULT_DECISION_GATE,
   scope: DEFAULT_ROUTING_SCOPE,
   skills: DEFAULT_ROUTING_SKILLS,
   timeoutMs: DEFAULT_TIMEOUT_MS,
@@ -271,9 +281,31 @@ const RoutingSkillsSchema = z
   .optional()
   .default(DEFAULT_ROUTING_SKILLS);
 
+const RoutingDecisionGateSchema = z
+  .object({
+    enabled: z.boolean().catch(DEFAULT_DECISION_GATE.enabled),
+    threshold: z.number().min(0).max(1).catch(DEFAULT_DECISION_GATE.threshold),
+    timeoutMs: z
+      .number()
+      .int()
+      .min(100)
+      .max(30_000)
+      .catch(DEFAULT_DECISION_GATE.timeoutMs),
+    minChars: z.number().int().min(1).catch(DEFAULT_DECISION_GATE.minChars),
+    contextTurns: z
+      .number()
+      .int()
+      .min(0)
+      .max(5)
+      .catch(DEFAULT_DECISION_GATE.contextTurns),
+  })
+  .strict()
+  .default(DEFAULT_DECISION_GATE);
+
 const RoutingSchema = z
   .object({
     minTriggerChars: z.number().int().min(1).catch(5),
+    decisionGate: RoutingDecisionGateSchema,
     scope: ScopeSchema.optional().default(DEFAULT_ROUTING_SCOPE),
     skills: RoutingSkillsSchema,
     timeoutMs: boundedInt(DEFAULT_TIMEOUT_MS, 1_000, 60_000),

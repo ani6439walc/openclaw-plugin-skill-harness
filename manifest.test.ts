@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import { describe, expect, it } from "vitest";
+import { createJsonSchemaValidatorProvider } from "openclaw/plugin-sdk/json-schema-validator";
 
 const manifest = JSON.parse(
   fs.readFileSync(new URL("./openclaw.plugin.json", import.meta.url), "utf-8"),
@@ -76,6 +77,65 @@ describe("skill-harness manifest", () => {
       maximum: 60_000,
       default: 5_000,
     });
+  });
+
+  it("validates an optional, strict routing decision gate", () => {
+    const routing = manifest.configSchema.properties.routing;
+    const gate = routing.properties.decisionGate;
+    expect(gate).toMatchObject({
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        enabled: { type: "boolean", default: false },
+        threshold: { type: "number", minimum: 0, maximum: 1, default: 0.5 },
+        timeoutMs: {
+          type: "integer",
+          minimum: 100,
+          maximum: 30_000,
+          default: 1_500,
+        },
+        minChars: { type: "integer", minimum: 1, default: 2 },
+        contextTurns: { type: "integer", minimum: 0, maximum: 5, default: 2 },
+      },
+    });
+    for (const field of Object.values(gate.properties))
+      expect(field).toHaveProperty("description", expect.any(String));
+    const validator = createJsonSchemaValidatorProvider({
+      dialect: "draft7",
+      formats: new Map(),
+    }).getValidator(routing);
+    for (const config of [
+      {},
+      { decisionGate: {} },
+      {
+        decisionGate: {
+          enabled: true,
+          threshold: 1,
+          timeoutMs: 30_000,
+          minChars: 1,
+          contextTurns: 0,
+        },
+      },
+    ]) {
+      expect(validator.check(config)).toBe(true);
+    }
+    for (const decisionGate of [
+      null,
+      { enabled: "true" },
+      { threshold: -0.01 },
+      { threshold: 1.01 },
+      { timeoutMs: 99 },
+      { timeoutMs: 30_001 },
+      { timeoutMs: 1500.5 },
+      { minChars: 0 },
+      { minChars: 1.5 },
+      { contextTurns: -1 },
+      { contextTurns: 6 },
+      { contextTurns: 2.5 },
+      { unknown: true },
+    ]) {
+      expect(validator.check({ decisionGate })).toBe(false);
+    }
   });
 
   it("does not expose routing model fields and does not apply null defaults to review models", () => {

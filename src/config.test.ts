@@ -13,6 +13,86 @@ import {
 } from "./constants.js";
 
 describe("resolveConfig", () => {
+  describe("routing.decisionGate", () => {
+    const defaults = {
+      enabled: false,
+      threshold: 0.5,
+      timeoutMs: 1_500,
+      minChars: 2,
+      contextTurns: 2,
+    };
+
+    it("defaults to disabled and fills partial settings", () => {
+      expect(resolveConfig({}).routing.decisionGate).toEqual(defaults);
+      expect(
+        resolveConfig({ routing: { decisionGate: { enabled: true } } }).routing
+          .decisionGate,
+      ).toEqual({ ...defaults, enabled: true });
+    });
+
+    it.each([
+      {
+        enabled: true,
+        threshold: 0,
+        timeoutMs: 100,
+        minChars: 1,
+        contextTurns: 0,
+      },
+      {
+        enabled: false,
+        threshold: 1,
+        timeoutMs: 30_000,
+        minChars: 12,
+        contextTurns: 5,
+      },
+    ])("preserves valid settings %j", (decisionGate) => {
+      expect(
+        resolveConfig({ routing: { decisionGate } }).routing.decisionGate,
+      ).toEqual(decisionGate);
+    });
+
+    it.each([
+      {
+        enabled: "true",
+        threshold: NaN,
+        timeoutMs: 99,
+        minChars: 0,
+        contextTurns: -1,
+      },
+      {
+        enabled: null,
+        threshold: Infinity,
+        timeoutMs: 30_001,
+        minChars: 1.5,
+        contextTurns: 6,
+      },
+      {
+        enabled: 1,
+        threshold: -0.1,
+        timeoutMs: 100.5,
+        minChars: "1",
+        contextTurns: 1.5,
+      },
+      {
+        threshold: 1.1,
+        timeoutMs: "100",
+        minChars: Infinity,
+        contextTurns: "1",
+      },
+    ])("defaults invalid fields in %j", (decisionGate) => {
+      expect(
+        resolveConfig({ routing: { decisionGate } }).routing.decisionGate,
+      ).toEqual(defaults);
+    });
+
+    it.each([null, false, [], { unknown: true }])(
+      "rejects invalid blocks %j",
+      (decisionGate) => {
+        expect(() => resolveConfig({ routing: { decisionGate } })).toThrow();
+      },
+    );
+  });
+
   it("defaults minTriggerChars to 5 and accepts positive integers", () => {
     expect(resolveConfig({}).routing.minTriggerChars).toBe(5);
     expect(
