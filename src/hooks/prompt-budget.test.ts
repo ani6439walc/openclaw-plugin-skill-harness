@@ -241,7 +241,7 @@ function gateResponse(probabilityTrue: number) {
     status: "ok" as const,
     provenance: {
       providerId: "fixture",
-      rubricVersion: "1",
+      rubricVersion: "2",
       runtimeGeneration: "test",
     },
     result: {
@@ -381,6 +381,10 @@ describe("prompt routing Decision gate", () => {
         ],
       },
       ctx,
+    );
+    expect(f.evaluate).toHaveBeenCalledExactlyOnceWith(
+      expect.anything(),
+      expect.objectContaining({ rubricVersion: "2" }),
     );
     expect(f.search).toHaveBeenCalledOnce();
     expect(f.search).toHaveBeenCalledWith(
