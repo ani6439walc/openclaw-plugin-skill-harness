@@ -61,21 +61,14 @@ const DEFAULT_ROUTING_SCOPE: ResolvedRoutingScopeConfig = {
 };
 const DEFAULT_SCOPE: ResolvedScopeConfig = DEFAULT_ROUTING_SCOPE;
 
-const DEFAULT_ROUTING_SKILLS: ResolvedRoutingSkillsConfig = {
-  related: {
-    relevanceThreshold: DEFAULT_RELATION_RELEVANCE_THRESHOLD,
-  },
-  search: { minCandidateScore: 0.6, timeoutMs: undefined as never },
-  nameMatch: {
-    maxEditDistance: 2,
-    minJaccardScore: 0.5,
-    genericTokens: [],
-  },
-  relevanceThreshold: 0.6,
-  maxInjectedSkills: 8,
-};
+const DEFAULT_QMD_TIMEOUT_MS = 15_000;
 
-const DEFAULT_SKILL_CANDIDATES = DEFAULT_ROUTING_SKILLS;
+const DEFAULT_ROUTING_SKILL_SEARCH = { limit: 8, minCandidateScore: 0.6 };
+
+const DEFAULT_ROUTING_SKILL_RERANK: ResolvedRoutingSkillsConfig["rerank"] = {
+  relevanceThreshold: 0.6,
+  relatedRelevanceThreshold: DEFAULT_RELATION_RELEVANCE_THRESHOLD,
+};
 
 const DEFAULT_DECISION: ResolvedRoutingDecisionConfig = {
   enabled: false,
@@ -88,14 +81,25 @@ const DEFAULT_ROUTING: ResolvedRoutingConfig = {
   minTriggerChars: 5,
   decision: DEFAULT_DECISION,
   scope: DEFAULT_ROUTING_SCOPE,
-  skills: DEFAULT_ROUTING_SKILLS,
+  skills: {
+    search: {
+      ...DEFAULT_ROUTING_SKILL_SEARCH,
+      timeoutMs: DEFAULT_QMD_TIMEOUT_MS,
+    },
+    rerank: DEFAULT_ROUTING_SKILL_RERANK,
+  },
   timeoutMs: DEFAULT_TIMEOUT_MS,
   queryMode: DEFAULT_QUERY_MODE,
   contextWindow: DEFAULT_CONTEXT_WINDOW,
 };
 
-const DEFAULT_SKILL_SEARCH: ResolvedSkillSearchConfig = {
-  collectionWeights: { meta: 3, body: 2, references: 1 },
+export const DEFAULT_SKILL_SEARCH: ResolvedSkillSearchConfig = {
+  collectionWeights: { nameMatch: 4, meta: 3, body: 2, references: 1 },
+  nameMatch: {
+    maxEditDistance: 2,
+    minJaccardScore: 0.5,
+    genericTokens: [],
+  },
 };
 
 const DEFAULT_WORKING_SET: ResolvedWorkingSetConfig = {
@@ -114,7 +118,7 @@ const DEFAULT_SKILLS: ResolvedSkillsConfig = {
 };
 
 const DEFAULT_QMD: ResolvedQmdConfig = {
-  timeoutMs: 15_000,
+  timeoutMs: DEFAULT_QMD_TIMEOUT_MS,
   indexRefreshIntervalSeconds: 300,
   embedding: { baseUrl: "", model: "", dimension: 1536 },
   expansion: { baseUrl: "", model: "" },
@@ -225,60 +229,63 @@ const GenericTokensSchema = z
     ),
   ]);
 
-const SkillCandidatesSearchSchema = z
+const RoutingSkillSearchSchema = z
   .object({
+    limit: z
+      .number()
+      .int()
+      .min(0)
+      .max(20)
+      .default(DEFAULT_ROUTING_SKILL_SEARCH.limit),
     minCandidateScore: z
       .number()
-      .finite()
       .min(0)
       .max(1)
-      .optional()
-      .default(0.6),
+      .default(DEFAULT_ROUTING_SKILL_SEARCH.minCandidateScore),
     timeoutMs: z.number().int().min(100).max(60_000).optional(),
   })
   .strict()
-  .optional()
-  .default(DEFAULT_ROUTING_SKILLS.search);
+  .default(DEFAULT_ROUTING_SKILL_SEARCH);
 
-const SkillCandidatesNameMatchSchema = z
+const SkillNameMatchSchema = z
   .object({
-    maxEditDistance: z.number().int().min(0).max(2).optional().default(2),
-    minJaccardScore: z.number().finite().min(0).max(1).optional().default(0.5),
+    maxEditDistance: z
+      .number()
+      .int()
+      .min(0)
+      .max(2)
+      .default(DEFAULT_SKILL_SEARCH.nameMatch.maxEditDistance),
+    minJaccardScore: z
+      .number()
+      .min(0)
+      .max(1)
+      .default(DEFAULT_SKILL_SEARCH.nameMatch.minJaccardScore),
     genericTokens: GenericTokensSchema,
   })
   .strict()
-  .optional()
-  .default(DEFAULT_ROUTING_SKILLS.nameMatch);
+  .default(DEFAULT_SKILL_SEARCH.nameMatch);
 
 const RoutingSkillsSchema = z
   .object({
-    related: z
+    search: RoutingSkillSearchSchema,
+    rerank: z
       .object({
         relevanceThreshold: z
           .number()
-          .finite()
           .min(0)
           .max(1)
-          .optional()
-          .default(DEFAULT_RELATION_RELEVANCE_THRESHOLD),
+          .default(DEFAULT_ROUTING_SKILL_RERANK.relevanceThreshold),
+        relatedRelevanceThreshold: z
+          .number()
+          .min(0)
+          .max(1)
+          .default(DEFAULT_ROUTING_SKILL_RERANK.relatedRelevanceThreshold),
       })
       .strict()
-      .optional()
-      .default(DEFAULT_ROUTING_SKILLS.related),
-    search: SkillCandidatesSearchSchema,
-    nameMatch: SkillCandidatesNameMatchSchema,
-    relevanceThreshold: z
-      .number()
-      .finite()
-      .min(0)
-      .max(1)
-      .optional()
-      .default(0.6),
-    maxInjectedSkills: z.number().int().min(0).max(20).optional().default(8),
+      .default(DEFAULT_ROUTING_SKILL_RERANK),
   })
   .strict()
-  .optional()
-  .default(DEFAULT_ROUTING_SKILLS);
+  .prefault({});
 
 const RoutingDecisionSchema = z
   .object({
@@ -390,6 +397,10 @@ const SkillSearchSchema = z
   .object({
     collectionWeights: z
       .object({
+        nameMatch: z
+          .number()
+          .positive()
+          .default(DEFAULT_SKILL_SEARCH.collectionWeights.nameMatch),
         meta: z
           .number()
           .positive()
@@ -403,8 +414,11 @@ const SkillSearchSchema = z
           .positive()
           .default(DEFAULT_SKILL_SEARCH.collectionWeights.references),
       })
+      .strict()
       .default(DEFAULT_SKILL_SEARCH.collectionWeights),
+    nameMatch: SkillNameMatchSchema,
   })
+  .strict()
   .default(DEFAULT_SKILL_SEARCH);
 
 const SharedSkillRootsSchema = z

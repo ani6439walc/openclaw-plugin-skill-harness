@@ -68,11 +68,16 @@ import type {
   RelationPreparationSummary,
 } from "../review/relations.js";
 import type { AvailableSkill } from "../skills/types.js";
-import { matchAvailableSkillNamesWithTokens } from "../skills/name-index.js";
+import type { SkillQmdSearchHit } from "../qmd/skill-index.js";
+import { fuseNameAndQmdRrf, searchSkillIndex } from "../skills/search.js";
 import {
-  buildCandidateSkillsUnionPool,
+  matchAvailableSkillNamesWithTokens,
+  type SkillNameCandidate,
+} from "../skills/name-index.js";
+import {
   buildSkillCandidateSuperset,
-  type SkillDiscoveryCandidate,
+  skillDiscoveryAttribution,
+  qmdCollections,
 } from "../skills/candidate-pool.js";
 import type { RoutingLlmResult } from "../types.js";
 import {
@@ -117,6 +122,7 @@ import {
   SKILL_HARNESS_SYSTEM_CONTEXT,
 } from "./system-context.js";
 export type { HookDeps } from "./types.js";
+export { formatConversationExpansionContext } from "../skills/search.js";
 
 import {
   PromptExecutions,
@@ -280,45 +286,6 @@ function eventError(error: unknown): string {
       "$1=[redacted]",
     )
     .slice(0, 240);
-}
-
-export function formatConversationExpansionContext(params: {
-  conversation?: readonly RecentTurn[];
-  candidateTokens?: readonly string[];
-}): string | undefined {
-  const hasConversation = Boolean(
-    params.conversation && params.conversation.length > 0,
-  );
-  const hasTokens = Boolean(
-    params.candidateTokens && params.candidateTokens.length > 0,
-  );
-
-  if (!hasConversation && !hasTokens) {
-    return undefined;
-  }
-
-  const sections: string[] = [
-    "You are expanding a query for conversational assistant skill & intent routing.\n" +
-      "- Ground the expansion in the ongoing conversation: resolve pronouns, slang, abbreviations, and elliptical expressions using the conversation context.\n" +
-      "- Stay faithful to the user's actual intent and context; do not introduce unrelated topics or invent scenarios not grounded in the query or conversation history.\n" +
-      "- Write search queries from the user's perspective (search query or direct question); do not write third-person descriptions of the user (avoid '使用者...', 'User asks...').\n" +
-      "- Strictly preserve the user's primary language and script (e.g. Traditional Chinese queries must produce Traditional Chinese expansions; never translate into English unless the user query is English).",
-  ];
-
-  if (hasTokens && params.candidateTokens) {
-    sections.push(
-      `Detected candidate skill terms in user query:\n${params.candidateTokens.join(", ")}`,
-    );
-  }
-
-  if (hasConversation && params.conversation) {
-    const conversationLines = params.conversation
-      .map((t) => `- [${t.role}] ${t.text.trim()}`)
-      .join("\n");
-    sections.push(`Recent conversation:\n${conversationLines}`);
-  }
-
-  return sections.join("\n\n");
 }
 
 function toPromptBuildResult(
@@ -1026,21 +993,10 @@ export function createHookHandlers(deps: HookDeps) {
     if (result === "stale") throw new Error("Prompt turn is no longer current");
   }
 
-  function normalizeSkillCollection(
-    collection: string,
-  ): SkillCollectionKind | undefined {
-    const norm = collection.trim().toLowerCase();
-    if (norm === "skill-meta" || norm === "meta") return "meta";
-    if (norm === "skill-body" || norm === "body") return "body";
-    if (norm === "skill-references" || norm === "references")
-      return "references";
-    return undefined;
-  }
-
   type SkillCandidateDiscoveryResult = {
     visibleSkills: AvailableSkill[];
-    nameCandidates: SkillDiscoveryCandidate[];
-    retrievalCandidates: SkillDiscoveryCandidate[];
+    nameCandidates: SkillNameCandidate[];
+    retrievalCandidates: SkillQmdSearchHit[];
     retrievalSemanticScores: number[];
     retrievalCollections: Record<SkillCollectionKind, number>;
     fallbackReason?: SkillCandidatePoolFallbackReason;
@@ -1077,7 +1033,7 @@ export function createHookHandlers(deps: HookDeps) {
     }
     params.ctx.hookInvocation?.assertActive();
 
-    let nameCandidates: SkillDiscoveryCandidate[] = [];
+    let nameCandidates: SkillNameCandidate[] = [];
     let matchedTokens: string[] = [];
     let fallbackReason: SkillCandidatePoolFallbackReason | undefined;
     let nameMatchStatus: "completed" | "error" = "completed";
@@ -1088,13 +1044,9 @@ export function createHookHandlers(deps: HookDeps) {
       const nameMatchResult = matchAvailableSkillNamesWithTokens({
         skills: visibleSkills,
         input: params.latestUserMessage,
-        options: policy.nameMatch,
+        options: params.refreshedConfig.skills.search.nameMatch,
       });
-      nameCandidates = nameMatchResult.candidates.map((candidate) => ({
-        ...candidate,
-        collections: ["meta" as const],
-        topCollection: "meta" as const,
-      }));
+      nameCandidates = nameMatchResult.candidates;
       matchedTokens = nameMatchResult.matchedTokens;
     } catch (error) {
       nameMatchStatus = "error";
@@ -1126,13 +1078,8 @@ export function createHookHandlers(deps: HookDeps) {
       );
     }
 
-    let retrievalCandidates: SkillDiscoveryCandidate[] = [];
+    let retrievalCandidates: SkillQmdSearchHit[] = [];
     let retrievalSemanticScores: number[] = [];
-
-    const expansionContext = formatConversationExpansionContext({
-      conversation: params.conversation,
-      candidateTokens: matchedTokens,
-    });
 
     const searchSkills = async () => {
       const searchStartedAtMs = Date.now();
@@ -1153,14 +1100,19 @@ export function createHookHandlers(deps: HookDeps) {
           timer = setTimeout(() => resolve("timeout"), policy.search.timeoutMs);
         });
         const outcome = await Promise.race([
-          qmdSkillIndex
-            .search({
+          searchSkillIndex(
+            qmdSkillIndex,
+            {
               agentId: params.routing.effectiveAgentId,
               query: params.latestUserMessage,
-              limit: policy.maxInjectedSkills,
+              limit: policy.search.limit * 5,
               includeEvidence: true,
-              ...(expansionContext ? { expansionContext } : {}),
-            })
+            },
+            {
+              conversation: params.conversation,
+              candidateTokens: matchedTokens,
+            },
+          )
             .then((hits) => ({ hits }))
             .catch((error) => ({ error })),
           timeout,
@@ -1183,46 +1135,18 @@ export function createHookHandlers(deps: HookDeps) {
           retrievalSemanticScores = outcome.hits.flatMap((hit) =>
             hit.semanticScore === undefined ? [] : [hit.semanticScore],
           );
-          retrievalCandidates = outcome.hits.flatMap((hit) => {
-            if (
-              hit.semanticScore === undefined ||
-              roundToDecimals(hit.semanticScore, 2) <
-                roundToDecimals(policy.search.minCandidateScore, 2)
-            ) {
-              return [];
-            }
-            const collections = [
-              ...new Set(
-                (hit.evidence ?? [])
-                  .map((e) => normalizeSkillCollection(e.collection))
-                  .filter((c): c is SkillCollectionKind => c !== undefined),
-              ),
-            ];
-            const topCollection = hit.evidence?.[0]
-              ? normalizeSkillCollection(hit.evidence[0].collection)
-              : collections[0];
-
-            return [
-              {
-                skillName: hit.name,
-                score: hit.semanticScore,
-                source: "direct-retrieval" as const,
-                collections: collections.length > 0 ? collections : undefined,
-                topCollection,
-                evidence: hit.evidence,
-              },
-            ];
-          });
-          for (const candidate of retrievalCandidates) {
-            for (const col of candidate.collections ?? []) {
-              retrievalCollections[col] += 1;
+          retrievalCandidates = outcome.hits.filter(
+            (hit) =>
+              hit.semanticScore !== undefined &&
+              roundToDecimals(hit.semanticScore, 2) >=
+                roundToDecimals(policy.search.minCandidateScore, 2),
+          );
+          for (const hit of retrievalCandidates) {
+            for (const collection of qmdCollections(hit).collections ?? []) {
+              retrievalCollections[collection] += 1;
             }
           }
-          const topHit = outcome.hits.find((hit) =>
-            retrievalCandidates.some(
-              (candidate) => candidate.skillName === hit.name,
-            ),
-          );
+          const topHit = retrievalCandidates[0];
           if (topHit) {
             searchReason = `#1 ${topHit.name} · RRF ${topHit.score.toFixed(4)}`;
             searchConfidence = topHit.semanticScore;
@@ -1244,7 +1168,7 @@ export function createHookHandlers(deps: HookDeps) {
           "completed",
           {
             status,
-            result: retrievalCandidates.map((candidate) => candidate.skillName),
+            result: retrievalCandidates.map((candidate) => candidate.name),
             ...(searchReason ? { reason: searchReason } : {}),
             ...(searchConfidence === undefined
               ? {}
@@ -1709,7 +1633,7 @@ export function createHookHandlers(deps: HookDeps) {
 
       const routingConfig = refreshedConfig.routing;
       const { decision, minTriggerChars } = routingConfig;
-      if (routingConfig.skills.maxInjectedSkills === 0) {
+      if (routingConfig.skills.search.limit === 0) {
         return toPromptBuildResult(undefined, workingSetSkillsXml);
       }
       if (
@@ -1870,16 +1794,23 @@ export function createHookHandlers(deps: HookDeps) {
               });
 
               assertActive();
-              const unionPool = buildCandidateSkillsUnionPool({
+              const originalIdentities = new Set<string>();
+              const unionPool = fuseNameAndQmdRrf({
                 visibleSkills: skillDiscoveryResult.visibleSkills,
                 nameCandidates: skillDiscoveryResult.nameCandidates,
-                retrievalCandidates: skillDiscoveryResult.retrievalCandidates,
-                maxInjectedSkills:
-                  refreshedConfig.routing.skills.maxInjectedSkills,
+                qmdHits: skillDiscoveryResult.retrievalCandidates,
+                nameMatchWeight:
+                  refreshedConfig.skills.search.collectionWeights.nameMatch,
+              }).filter(({ skill }) => {
+                const identity = canonicalIdentity(skill.name);
+                if (originalIdentities.has(identity)) return false;
+                originalIdentities.add(identity);
+                return true;
               });
+              const originalSkills = unionPool.map(({ skill }) => skill);
 
               const graphResolver =
-                unionPool.candidateSkills.length > 0 && deps.dataRoot
+                originalSkills.length > 0 && deps.dataRoot
                   ? await createRelationGraphResolver(
                       deps.dataRoot,
                       skillDiscoveryResult.visibleSkills,
@@ -1887,22 +1818,19 @@ export function createHookHandlers(deps: HookDeps) {
                   : undefined;
               const relationGraph = graphResolver
                 ? await graphResolver.resolve(
-                    unionPool.candidateSkills.map((skill) => skill.name),
+                    originalSkills.map((skill) => skill.name),
                   )
                 : new Map();
               const related = expandRelatedCandidates(
-                unionPool.candidateSkills,
+                originalSkills,
                 skillDiscoveryResult.visibleSkills,
                 relationGraph,
               );
               const superset = buildSkillCandidateSuperset({
-                originals: unionPool.candidateSkills,
-                nameCandidates: skillDiscoveryResult.nameCandidates,
-                retrievalCandidates: skillDiscoveryResult.retrievalCandidates,
+                originals: unionPool,
                 expanded: related.candidateSkills,
                 expandedNames: related.added,
                 visibleSkills: skillDiscoveryResult.visibleSkills,
-                enabled: true,
               });
               if (related.added.length > 0 && graphResolver) {
                 assertActive();
@@ -1928,10 +1856,10 @@ export function createHookHandlers(deps: HookDeps) {
                 "completed" | "skipped" | "unavailable" | "error" = "skipped";
               let rerankError: string | undefined;
               const rerankStartedAtMs = Date.now();
-              const visibleMap = new Map(
-                skillDiscoveryResult.visibleSkills.map((s) => [
-                  canonicalIdentity(s.name),
-                  s,
+              const candidateByIdentity = new Map(
+                superset.candidateSkills.map((skill) => [
+                  canonicalIdentity(skill.name),
+                  skill,
                 ]),
               );
 
@@ -1971,23 +1899,14 @@ export function createHookHandlers(deps: HookDeps) {
                     confidence = llmResult.confidence;
                     selectedSkills = [...llmResult.skills];
 
-                    const candidates = new Set(
-                      superset.candidateSkills.map((skill) =>
-                        canonicalIdentity(skill.name),
-                      ),
-                    );
                     matchedSkills = [
                       ...new Set(llmResult.skills.map(canonicalIdentity)),
                     ]
-                      .filter((name) => candidates.has(name))
                       .flatMap((name) => {
-                        const skill = visibleMap.get(name);
+                        const skill = candidateByIdentity.get(name);
                         return skill ? [skill] : [];
                       })
-                      .slice(
-                        0,
-                        refreshedConfig.routing.skills.maxInjectedSkills,
-                      );
+                      .slice(0, refreshedConfig.routing.skills.search.limit);
                   } else {
                     rerankStatus = "unavailable";
                     rerankError = "Routing selection unavailable";
@@ -2010,22 +1929,18 @@ export function createHookHandlers(deps: HookDeps) {
                 references: 0,
               };
               const injectedCandidates: InputSkillDiscovery["injectedSkills"] =
-                unionPool.pool
-                  .filter((candidate) =>
+                unionPool
+                  .filter(({ skill }) =>
                     matchedSkills.some(
-                      (skill) => skill.name === candidate.skillName,
+                      (matched) => matched.name === skill.name,
                     ),
                   )
                   .map((candidate) => {
-                    for (const col of candidate.collections ?? []) {
+                    const attribution = skillDiscoveryAttribution(candidate);
+                    for (const col of attribution.collections ?? []) {
                       injectedCollections[col] += 1;
                     }
-                    return {
-                      name: candidate.skillName,
-                      source: candidate.source,
-                      collections: candidate.collections,
-                      topCollection: candidate.topCollection,
-                    };
+                    return attribution;
                   });
 
               const finalSkillNames = new Set(
@@ -2035,7 +1950,8 @@ export function createHookHandlers(deps: HookDeps) {
                 ...decision,
                 injected:
                   decision.score >=
-                    refreshedConfig.routing.skills.related.relevanceThreshold &&
+                    refreshedConfig.routing.skills.rerank
+                      .relatedRelevanceThreshold &&
                   finalSkillNames.has(canonicalIdentity(decision.skill)),
               }));
               for (const skill of matchedSkills) {
@@ -2071,7 +1987,7 @@ export function createHookHandlers(deps: HookDeps) {
               }
               if (
                 skillDiscoveryResult.retrievalCandidates.some((candidate) =>
-                  finalSkillNames.has(canonicalIdentity(candidate.skillName)),
+                  finalSkillNames.has(canonicalIdentity(candidate.name)),
                 )
               ) {
                 contributedBy.push("search");
@@ -2148,7 +2064,8 @@ export function createHookHandlers(deps: HookDeps) {
                 matchedSkills,
                 relationDecisions,
                 relationRelevanceThreshold:
-                  refreshedConfig.routing.skills.related.relevanceThreshold,
+                  refreshedConfig.routing.skills.rerank
+                    .relatedRelevanceThreshold,
               });
             },
             turnSignal,

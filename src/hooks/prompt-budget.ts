@@ -9,7 +9,7 @@ export function promptRoutingBudgetMs(
   routing: ResolvedRoutingConfig,
   stage: "all" | "pipeline" = "all",
 ): number {
-  const hasDynamicSkills = routing.skills.maxInjectedSkills > 0;
+  const hasDynamicSkills = routing.skills.search.limit > 0;
   return (
     (stage === "all" && hasDynamicSkills && routing.decision.enabled
       ? routing.decision.timeoutMs

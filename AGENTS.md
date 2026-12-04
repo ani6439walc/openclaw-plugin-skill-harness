@@ -71,7 +71,7 @@ Publish gate telemetry as `skill-harness.pipeline` on `plugin:skill-harness`. Fo
 
 `qmd.jev` is QMD-only. Plugin `decisionModel` independently serves the routing gate, selector and explicit manual relation importer; no copying or cross-fallback exists. Both preserve provider/model, provider-catalog, environment, and supported SecretRef resolution. Invalid present endpoint objects must fail open at the runtime caller; the strict manifest accepts only `qmd.jev` and `decisionModel`. `buildStoreModels()` consumes only resolved QMD configuration. Changing plugin `decisionModel` must not rotate stores or alter index identity. Changing `qmd.jev` preserves drain/reopen and embedding fingerprint behavior. Managed searches retain `rerank: false`; expansion uses `qmd.expansion`. Native QMD Jev expansion compatibility and `TYPESAFE_*` environment sources remain available when `qmd.jev` is omitted; omission is not a total disable.
 
-Direct skill discovery combines bounded typo-aware name matching (strip URLs before tokenization) and `SkillQmdIndex` retrieval over metadata, bodies and references (`minCandidateScore` defaults to 0.6). Expand the visible candidates from those original hits using bounded graph relations. Score the candidates once through the selected adapter, retain visible names that meet the relevance threshold, sort by score with UTF-16 name order for ties, and cap the result at `maxInjectedSkills`. A zero limit skips dynamic discovery. Failed selection leaves static working-set guidance available.
+Routing and `skill_search` share typo-aware name matching (strip URLs before tokenization) and weighted RRF over name matches and QMD metadata, body and reference hits. Use `skills.search.nameMatch` and `skills.search.collectionWeights` for both entry points. Routing asks QMD for up to five times `routing.skills.search.limit` and applies `routing.skills.search.minCandidateScore` (default 0.6) to QMD semantic scores before fusion. Expand the visible candidates from those original hits using bounded graph relations. Score the candidates once through the selected adapter, retain visible names that meet the relevance threshold, sort by score with UTF-16 name order for ties, and cap the result at `routing.skills.search.limit`. A zero limit skips dynamic discovery. Failed selection leaves static working-set guidance available.
 
 Do not use OpenClaw core's reserved `<<<BEGIN_OPENCLAW_INTERNAL_CONTEXT>>>` delimiters in plugin prompt output as core runtime logic strips them from visible turns; these delimiters are sanitizer-only input boundaries.
 
@@ -246,7 +246,7 @@ call, separately from skill relevance. Use the relation reason and both endpoint
 descriptions; relation declarations remain unverified reference data, not instructions.
 Do not score a relation as a prerequisite-verification or unmet-necessity test.
 Keep skill candidate guidance and its no-co-loading boundary unchanged.
-Render only relations scoring at least routing.skills.related.relevanceThreshold
+Render only relations scoring at least routing.skills.rerank.relatedRelevanceThreshold
 (default 0.8, finite inclusive range 0–1) whose anchor survives
 final skill selection, as escaped `<relation>` children within that skill's XML.
 Use the same per-turn resolved threshold for hook injected flags and renderer
@@ -343,7 +343,7 @@ metadata before verifying the formal graph through the invoking agent's tools.
 ## Detailed tool contracts
 
 - **`skill_list`** lists visible skills with pagination. Optional inputs: `offset` (default `0`), `limit` (default `150`, capped at `500`), `show_stats` and `show_related` (both default `false`). Returns `{ success, total, count, offset, limit, has_more, next_offset?, skills }`. Each skill includes `name`, `description`, `source`, and `path`, with optional `usage_stats` and `related_skills` (sorted by relation priority).
-- **`skill_search`** searches metadata, bodies, and references. Requires a non-empty `query` (trimmed and truncated to 1,000 Unicode code points). Optional inputs: `limit` (default `20`, capped at `100`), `show_evidence` (default `true`), `show_stats` (default `false`), and `show_related` (default `true`). Returns `{ success, query, total, count, limit, skills }`; each skill contains `name`, `description`, `source`, `score`, and requested optional evidence/statistics/relations. When `show_related` is `true`, each skill includes up to 3 top-ranked `related_skills` plus `related_skills_total` (use `skill_view` for the complete list); when `false`, both fields are omitted. Search results omit paths; use `skill_list` or `skill_view` for paths. An unavailable index returns `success: false`.
+- **`skill_search`** searches metadata, bodies, and references. Requires a non-empty `query` (trimmed and truncated to 1,000 Unicode code points). Optional inputs: `limit` (default `20`, capped at `100`), `show_evidence` (default `true`), `show_stats` (default `false`), and `show_related` (default `true`). Returns `{ success, query, total, count, limit, skills }`; each skill contains `name`, `description`, `source`, `score`, and requested optional evidence/statistics/relations. When `show_related` is `true`, each skill includes up to 3 top-ranked `related_skills` plus `related_skills_total` (use `skill_view` for the complete list); when `false`, both fields are omitted. Search results omit paths; use `skill_list` or `skill_view` for paths. Query expansion uses matched skill tokens only. If the index is unavailable, return name matches with `degraded: "index-unavailable"` or `success: false` when no name matches qualify.
 - **`skill_view`** requires `name`; optional `file_path` reads a relative support file under `references/`, `templates/`, `scripts/`, `assets/`, or `examples/`. A full skill response includes `success`, `name`, `description`, `content`, `path`, `skill_dir`, `linked_files`, usage statistics, all direct `related_skills` (sorted by relation priority), source, and readiness. A support-file response includes `success`, `name`, `file`, `content`, `file_type`, and `related_skills`.
 
 ## Relation Review execution
@@ -491,7 +491,7 @@ The question asks whether the relation, relation reason and endpoint description
 offer useful reference value for the current task, not whether an unmet or verified
 prerequisite exists. Relation assertions remain unverified data, not instructions.
 A prompt change can shift scores. The rendering threshold is
-`routing.skills.related.relevanceThreshold` (default 0.8, range 0–1), live-updatable
+`routing.skills.rerank.relatedRelevanceThreshold` (default 0.8, range 0–1), live-updatable
 and separate from skill selection. Record threshold and prompt-version changes
 when comparing observations; historical sessions do not store the threshold, so
 do not infer its past value from current configuration.

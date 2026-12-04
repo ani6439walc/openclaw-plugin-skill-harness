@@ -270,14 +270,20 @@
           },
           "search": {
             "type": "object",
-            "description": "Skill search QMD collection weights.",
+            "description": "Shared skill search settings for automatic routing and the skill_search tool.",
             "additionalProperties": false,
             "properties": {
               "collectionWeights": {
                 "type": "object",
                 "additionalProperties": false,
-                "description": "Relative weights (positive floats or integers, e.g. 1.5, 0.8) for weighted RRF across skill collections. Defaults to meta: 3, body: 2, references: 1.",
+                "description": "Positive relative weights for weighted reciprocal rank fusion (RRF) across name matching, metadata, bodies and references.",
                 "properties": {
+                  "nameMatch": {
+                    "type": "number",
+                    "exclusiveMinimum": 0,
+                    "default": 4,
+                    "description": "Relative RRF weight for typo-aware skill-name matches."
+                  },
                   "meta": {
                     "type": "number",
                     "exclusiveMinimum": 0,
@@ -297,6 +303,36 @@
                     "description": "Relative RRF weight (positive float or integer, e.g. 1.5, 0.8) for the skill-references collection."
                   }
                 }
+              },
+              "nameMatch": {
+                "type": "object",
+                "additionalProperties": false,
+                "description": "Deterministic typo-aware skill-name matching for the latest request or tool query.",
+                "properties": {
+                  "maxEditDistance": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 2,
+                    "default": 2,
+                    "description": "Maximum classic Levenshtein distance for a name token typo."
+                  },
+                  "minJaccardScore": {
+                    "type": "number",
+                    "minimum": 0,
+                    "maximum": 1,
+                    "default": 0.5,
+                    "description": "Inclusive typo-aware token-set Jaccard score required for a name candidate."
+                  },
+                  "genericTokens": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "default": [],
+                    "description": "Tokens that suppress only a one-token name-match request after normalization."
+                  }
+                },
+                "default": {}
               }
             },
             "default": {}
@@ -397,8 +433,15 @@
               "search": {
                 "type": "object",
                 "additionalProperties": false,
-                "description": "Direct SkillRouter retrieval used only while building prompt candidates.",
+                "description": "Prompt-build skill candidate retrieval and injection limits.",
                 "properties": {
+                  "limit": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 20,
+                    "default": 8,
+                    "description": "Maximum number of injected skills. Zero skips dynamic skill routing. QMD retrieval returns up to five times this limit."
+                  },
                   "minCandidateScore": {
                     "type": "number",
                     "minimum": 0,
@@ -415,62 +458,27 @@
                 },
                 "default": {}
               },
-              "nameMatch": {
+              "rerank": {
                 "type": "object",
                 "additionalProperties": false,
-                "description": "Deterministic latest-request skill-name matching.",
+                "description": "Decision score thresholds for skill and advisory relation injection.",
                 "properties": {
-                  "maxEditDistance": {
-                    "type": "integer",
-                    "minimum": 0,
-                    "maximum": 2,
-                    "default": 2,
-                    "description": "Maximum classic Levenshtein distance for a name token typo."
-                  },
-                  "minJaccardScore": {
+                  "relevanceThreshold": {
                     "type": "number",
                     "minimum": 0,
                     "maximum": 1,
-                    "default": 0.5,
-                    "description": "Inclusive typo-aware token-set Jaccard score required for a name candidate."
+                    "default": 0.6,
+                    "description": "Inclusive relevance threshold for candidate skill selection."
                   },
-                  "genericTokens": {
-                    "type": "array",
-                    "items": {
-                      "type": "string"
-                    },
-                    "default": [],
-                    "description": "Tokens that suppress only a one-token name-match request after normalization."
-                  }
-                },
-                "default": {}
-              },
-              "relevanceThreshold": {
-                "type": "number",
-                "minimum": 0,
-                "maximum": 1,
-                "default": 0.6,
-                "description": "Inclusive relevance threshold for candidate skill selection."
-              },
-              "maxInjectedSkills": {
-                "type": "integer",
-                "minimum": 0,
-                "maximum": 20,
-                "default": 8,
-                "description": "Maximum input-matched skills injected into advisory context."
-              },
-              "related": {
-                "type": "object",
-                "additionalProperties": false,
-                "properties": {
-                  "relevanceThreshold": {
+                  "relatedRelevanceThreshold": {
                     "type": "number",
                     "minimum": 0,
                     "maximum": 1,
                     "default": 0.8,
                     "description": "Inclusive reference-value threshold for advisory skill relation injection; does not affect skill selection or candidate expansion."
                   }
-                }
+                },
+                "default": {}
               }
             },
             "default": {}

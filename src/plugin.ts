@@ -419,6 +419,7 @@ export function createPlugin(
         scheduleSkillSearchIndex,
         nativeBundledSkillsDir: deps.nativeBundledSkillsDir,
         getSharedRoots: () => config.skills.sharedRoots,
+        getSearchConfig: () => refreshLiveConfigFromRuntime().skills.search,
       });
 
       if (

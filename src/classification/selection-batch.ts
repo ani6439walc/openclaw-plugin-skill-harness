@@ -165,8 +165,8 @@ export function parseSelectionResult(
       confidence: 0,
       reason: `${prefix} → no candidate questions to evaluate`,
     };
-  const skillThreshold = config.routing.skills.relevanceThreshold ?? 0.6;
-  const maxSkills = config.routing.skills.maxInjectedSkills ?? 8;
+  const skillThreshold = config.routing.skills.rerank.relevanceThreshold;
+  const maxSkills = config.routing.skills.search.limit;
   const directQualifyingSkills = skillProbabilities
     .filter((sp) => sp.prob >= skillThreshold)
     .sort(

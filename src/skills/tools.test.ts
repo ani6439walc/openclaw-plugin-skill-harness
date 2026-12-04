@@ -5,6 +5,7 @@ import { DatabaseSync } from "node:sqlite";
 import { createHash } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
 vi.mock("node:fs", { spy: true });
+import { resolveConfig } from "../config.js";
 import { registerSkillTools } from "./tools.js";
 import {
   createReviewToolRegistry,
@@ -330,6 +331,8 @@ describe("registerSkillTools", () => {
       registerSkillTools(api, {
         qmdSkillIndex,
         scheduleSkillSearchIndex,
+        bundledSkillsDir: "",
+        homeDir: path.join(stateDir, "home"),
       });
       const tools = toolsForAgent(api, "main");
       const search = tools.get("skill_search");
@@ -347,7 +350,7 @@ describe("registerSkillTools", () => {
             name: "react",
             description: "Build React UIs",
             source: "workspace",
-            score: 0.84,
+            score: 0.84 + 4 / 61,
           },
         ],
       });
@@ -360,6 +363,9 @@ describe("registerSkillTools", () => {
         query: "react ui",
         limit: 20,
         includeEvidence: true,
+        expansionContext: expect.stringContaining(
+          "Detected candidate skill terms in user query:\nreact",
+        ),
       });
     } finally {
       fs.rmSync(workspaceDir, { recursive: true, force: true });
@@ -387,6 +393,8 @@ describe("registerSkillTools", () => {
       registerSkillTools(api, {
         qmdSkillIndex,
         scheduleSkillSearchIndex,
+        bundledSkillsDir: "",
+        homeDir: path.join(stateDir, "home"),
       });
       const tools = toolsForAgent(api, "subagent-1");
       const search = tools.get("skill_search");
@@ -394,13 +402,82 @@ describe("registerSkillTools", () => {
 
       const result = await runTool(search, { query: "react ui" });
       expect(result).toMatchObject({
-        success: false,
-        error: "skill search index is not ready",
+        success: true,
+        degraded: "index-unavailable",
+        skills: [{ name: "react", score: 4 / 61 }],
       });
       expect(scheduleSkillSearchIndex).toHaveBeenCalledWith("subagent-1");
     } finally {
       fs.rmSync(workspaceDir, { recursive: true, force: true });
       fs.rmSync(stateDir, { recursive: true, force: true });
+    }
+  });
+
+  it("uses current search weights and name-match settings for standalone QMD expansion and ranking", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "skill-tools-rrf-"));
+    try {
+      const workspace = path.join(tmp, "workspace");
+      writeSkill(workspace, "react", {}, "Build React UIs");
+      writeSkill(workspace, "other", {}, "Another skill");
+      const api = createApi(path.join(tmp, "state"), workspace);
+      const qmdSearch = vi.fn<SkillQmdIndex["search"]>(async () => [
+        { name: "other", score: 0.09, semanticScore: 0.01 },
+        { name: "react", score: 0.02, semanticScore: 0.02 },
+      ]);
+      let config = resolveConfig({}).skills.search;
+      registerSkillTools(api, {
+        qmdSkillIndex: {
+          schedule: vi.fn(),
+          search: qmdSearch,
+          getStatus: () => "ready",
+          close: vi.fn(),
+        },
+        getSearchConfig: () => config,
+        bundledSkillsDir: "",
+        homeDir: path.join(tmp, "home"),
+      });
+      const search = toolsForAgent(api, "main").get("skill_search");
+      const query = { query: "reac", show_related: false };
+
+      expect((await runTool(search, query)).skills).toMatchObject([
+        { name: "other", score: 0.09 },
+        { name: "react", score: 0.02 + 4 / 61 },
+      ]);
+      config = resolveConfig({
+        skills: { search: { collectionWeights: { nameMatch: 5.5 } } },
+      }).skills.search;
+      expect(
+        (await runTool(search, { ...query, limit: 1 })).skills,
+      ).toMatchObject([{ name: "react", score: 0.02 + 5.5 / 61 }]);
+
+      const exact = await runTool(search, { ...query, query: "react" });
+      expect(exact.skills[0].name).toBe("react");
+      const expansion = qmdSearch.mock.lastCall?.[0].expansionContext;
+      expect(expansion).toContain(
+        "Detected candidate skill terms in user query:\nreact",
+      );
+      expect(expansion).not.toContain("conversation");
+
+      for (const [input, nameMatch, expectContext] of [
+        ["reac", { maxEditDistance: 0 }, false],
+        ["react interface", { minJaccardScore: 0.8 }, true],
+        ["react", { genericTokens: ["react"] }, false],
+        ["unrelated", {}, false],
+      ] as const) {
+        config = resolveConfig({ skills: { search: { nameMatch } } }).skills
+          .search;
+        expect(
+          (await runTool(search, { ...query, query: input })).skills,
+        ).toMatchObject([
+          { name: "other", score: 0.09 },
+          { name: "react", score: 0.02 },
+        ]);
+        expect("expansionContext" in qmdSearch.mock.lastCall![0]).toBe(
+          expectContext,
+        );
+      }
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
     }
   });
 
@@ -433,7 +510,11 @@ describe("registerSkillTools", () => {
         getStatus: vi.fn((_agentId: string) => "ready"),
         close: vi.fn(async () => {}),
       };
-      registerSkillTools(api, { qmdSkillIndex });
+      registerSkillTools(api, {
+        qmdSkillIndex,
+        bundledSkillsDir: "",
+        homeDir: path.join(stateDir, "home"),
+      });
       const search = toolsForAgent(api, "main").get("skill_search");
 
       await expect(runTool(search, { query: "   " })).resolves.toEqual({
@@ -447,7 +528,7 @@ describe("registerSkillTools", () => {
         query: "react",
         skills: [
           {
-            score: 0.84,
+            score: 0.84 + 4 / 61,
           },
         ],
       });
@@ -456,6 +537,9 @@ describe("registerSkillTools", () => {
         query: "react",
         limit: 20,
         includeEvidence: true,
+        expansionContext: expect.stringContaining(
+          "Detected candidate skill terms in user query:\nreact",
+        ),
       });
     } finally {
       fs.rmSync(workspaceDir, { recursive: true, force: true });
@@ -473,11 +557,33 @@ describe("registerSkillTools", () => {
     try {
       writeSkill(workspaceDir, "react", {}, "Build React UIs");
       const api = createApi(stateDir, workspaceDir);
-      registerSkillTools(api);
+      const options = {
+        bundledSkillsDir: "",
+        homeDir: path.join(stateDir, "home"),
+      };
+      registerSkillTools(api, options);
       const missing = toolsForAgent(api, "main").get("skill_search");
-      await expect(runTool(missing, { query: "react" })).resolves.toEqual({
+      await expect(runTool(missing, { query: "unrelated" })).resolves.toEqual({
         success: false,
         error: "skill search index is not ready",
+      });
+
+      await expect(
+        runTool(missing, { query: "react", limit: 1, show_stats: true }),
+      ).resolves.toMatchObject({
+        success: true,
+        degraded: "index-unavailable",
+        count: 1,
+        limit: 1,
+        skills: [
+          {
+            name: "react",
+            score: 4 / 61,
+            usage_stats: expect.any(Object),
+            related_skills: [],
+            related_skills_total: 0,
+          },
+        ],
       });
 
       const notReady: SkillQmdIndex = {
@@ -486,14 +592,10 @@ describe("registerSkillTools", () => {
         getStatus: vi.fn((_agentId: string) => "building"),
         close: vi.fn(async () => {}),
       };
-      registerSkillTools(createApi(stateDir, workspaceDir), {
-        qmdSkillIndex: notReady,
-      });
-      // re-register on fresh api
       const api2 = createApi(stateDir, workspaceDir);
-      registerSkillTools(api2, { qmdSkillIndex: notReady });
+      registerSkillTools(api2, { ...options, qmdSkillIndex: notReady });
       const search = toolsForAgent(api2, "main").get("skill_search");
-      await expect(runTool(search, { query: "react" })).resolves.toEqual({
+      await expect(runTool(search, { query: "unrelated" })).resolves.toEqual({
         success: false,
         error: "skill search index is not ready",
       });
@@ -1226,7 +1328,7 @@ describe("registerSkillTools", () => {
       expect(searchDefault.skills[0]).toMatchObject({
         name: "alpha",
         description: "ASCII alpha skill.",
-        score: 0.92,
+        score: 0.92 + 4 / 61,
         evidence: [{ snippet: "ASCII alpha skill." }],
         related_skills: [],
         related_skills_total: 0,
@@ -1382,7 +1484,9 @@ describe("registerSkillTools", () => {
       nextHits = undefined;
       readFileSyncSpy.mockClear();
       statAsyncSpy.mockClear();
-      expect(await runTool(search, { query: "react" })).toMatchObject({
+      expect(
+        await runTool(search, { query: "unrelated", show_stats: true }),
+      ).toMatchObject({
         success: false,
       });
       expect(countStatsReads()).toBe(0);
@@ -1392,7 +1496,9 @@ describe("registerSkillTools", () => {
       nextHits = [];
       readFileSyncSpy.mockClear();
       statAsyncSpy.mockClear();
-      expect(await runTool(search, { query: "react" })).toMatchObject({
+      expect(
+        await runTool(search, { query: "unrelated", show_stats: true }),
+      ).toMatchObject({
         success: true,
         total: 0,
         skills: [],
@@ -1404,7 +1510,9 @@ describe("registerSkillTools", () => {
       nextHits = [{ name: "nonexistent", score: 0.9 }];
       readFileSyncSpy.mockClear();
       statAsyncSpy.mockClear();
-      expect(await runTool(search, { query: "react" })).toMatchObject({
+      expect(
+        await runTool(search, { query: "unrelated", show_stats: true }),
+      ).toMatchObject({
         success: true,
         total: 0,
         skills: [],
