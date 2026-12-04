@@ -89,12 +89,20 @@ export async function evaluateSelection(params: {
   batch: DecisionBatch;
   signal: AbortSignal;
   timeoutMs: number;
+  purpose?: string;
+  rubricVersion?: string;
+  assertCurrent?: () => void;
   assertActive?: () => void;
   legacy?: () => Promise<unknown>;
 }): Promise<unknown | undefined> {
+  const assertActive = () => {
+    params.signal.throwIfAborted();
+    params.assertActive?.();
+    params.assertCurrent?.();
+  };
   params.signal.throwIfAborted();
   try {
-    params.assertActive?.();
+    assertActive();
     if (!supportedInput(params.batch)) {
       logger.warn("selection unavailable reason=unsupported-input");
       return undefined;
@@ -104,23 +112,21 @@ export async function evaluateSelection(params: {
       resolveAgentConfig(config, params.agentId)?.decisionModel,
       () => config.agents?.defaults?.decisionModel,
     );
-    params.signal.throwIfAborted();
-    params.assertActive?.();
+    assertActive();
     if (route === "legacy") {
       const result = await params.legacy?.();
-      params.signal.throwIfAborted();
-      params.assertActive?.();
+      assertActive();
       return result;
     }
     const outcome = await params.api.runtime.decisions.evaluate(params.batch, {
       agentId: params.agentId,
-      purpose: "skill-harness.unified-selection",
-      rubricVersion: "2",
+      purpose: params.purpose ?? "skill-harness.unified-selection",
+      rubricVersion: params.rubricVersion ?? "2",
       timeoutMs: Math.min(params.timeoutMs, 30_000),
       signal: params.signal,
+      ...(params.assertCurrent ? { assertCurrent: params.assertCurrent } : {}),
     });
-    params.signal.throwIfAborted();
-    params.assertActive?.();
+    assertActive();
     if (outcome?.status === "ok") return outcome.result;
     const reason =
       outcome?.status === "unavailable" &&
@@ -131,8 +137,10 @@ export async function evaluateSelection(params: {
       `selection unavailable route=host reason=${reason} questionCount=${Object.keys(params.batch.questions).length}`,
     );
     return undefined;
-  } catch {
+  } catch (error) {
     params.signal.throwIfAborted();
+    params.assertCurrent?.();
+    if (error instanceof Error && error.name === "AbortError") throw error;
     logger.warn("selection unavailable reason=operation-failed");
     return undefined;
   }

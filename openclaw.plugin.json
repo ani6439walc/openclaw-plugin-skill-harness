@@ -170,7 +170,7 @@
         "type": "object",
         "additionalProperties": false,
         "required": ["model"],
-        "description": "Optional TypeSafe endpoint for candidate selection when no host Decision model is selected, and for explicit manual relation classification. Independent of qmd.jev.",
+        "description": "Optional TypeSafe endpoint for the routing gate and candidate selection when no host Decision model is selected, and for explicit manual relation classification. Independent of qmd.jev.",
         "properties": {
           "baseUrl": {
             "type": "string",
@@ -313,7 +313,47 @@
             "type": "integer",
             "minimum": 1,
             "default": 5,
-            "description": "Minimum trimmed current request length in UTF-16 code units for automatic skill routing, before adding conversation context. Static working-set guidance and manual tools remain available."
+            "description": "Minimum trimmed current request length in UTF-16 code units when the Decision gate is disabled or unavailable. Static working-set guidance and manual tools remain available."
+          },
+          "decisionGate": {
+            "type": "object",
+            "description": "Optional Decision evaluation before dynamic skill discovery.",
+            "additionalProperties": false,
+            "properties": {
+              "enabled": {
+                "type": "boolean",
+                "default": false,
+                "description": "Enable the Decision gate for automatic dynamic skill routing."
+              },
+              "threshold": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1,
+                "default": 0.5,
+                "description": "Minimum probability that skill routing is useful for the current request."
+              },
+              "timeoutMs": {
+                "type": "integer",
+                "minimum": 100,
+                "maximum": 30000,
+                "default": 1500,
+                "description": "Decision gate deadline in milliseconds. A timeout falls back to minTriggerChars."
+              },
+              "minChars": {
+                "type": "integer",
+                "minimum": 1,
+                "default": 2,
+                "description": "Minimum trimmed current request length in UTF-16 code units before evaluating the gate."
+              },
+              "contextTurns": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 5,
+                "default": 2,
+                "description": "Maximum number of preceding sanitized user or assistant messages sent as gate evidence."
+              }
+            },
+            "default": {}
           },
           "scope": {
             "type": "object",

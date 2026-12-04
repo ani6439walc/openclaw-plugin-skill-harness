@@ -38,7 +38,8 @@ These papers provide context for the design choices and related directions. The 
 flowchart TD
   U[Conversation turn] --> H[OpenClaw before_prompt_build]
   H --> W[Static working-set descriptions]
-  H --> S[Skill candidates: name matching and QMD search]
+  H --> D[Routing trigger: request length or opt-in Decision gate]
+  D -->|Admitted| S[Skill candidates: name matching and QMD search]
   G[Private skill-relation graph] -.-> S
   S --> J[One constrained Decision selection call]
   G -. Bounded relation relevance questions .-> J
@@ -63,7 +64,7 @@ flowchart TD
 ### Before a reply
 
 1. Add skill-discovery guidance and the configured static working-set descriptions. Automatic workspace/workshop additions can be controlled separately.
-2. For eligible agents and chats, combine typo-aware skill name matching with QMD search over the configured conversation context.
+2. For eligible agents and chats, check the current request length or the opt-in Decision gate. When admitted, combine typo-aware skill name matching with QMD search over the configured conversation context.
 3. Deduplicate the retrieved skills. If the graph has usable evidence, expand one bounded hop from the original matches. A nonempty pool gets at most one Decision evaluation with a question for each skill and each eligible relation.
 4. Inject selected skill descriptions up to the configured limit. Include a relation hint only when its anchor skill was selected and the relation meets its own relevance threshold.
 5. The agent loads a skill or one of its reference files through `skill_view`.
@@ -127,7 +128,7 @@ Merge this entry into your existing `openclaw.json`:
 }
 ```
 
-`qmd.embedding.model` and `qmd.expansion.model` are required. The two Jev endpoints are optional and independent: `qmd.jev` serves QMD search only; plugin `decisionModel` serves automatic candidate selection when no host Decision model is selected, and the existing manual relation importer. Each endpoint, when present, requires a nonempty `model`; `baseUrl` and `apiKey` are optional. The example's `bifrost` and `typesafe` providers must already exist in OpenClaw's provider configuration. `provider/model` resolves endpoints and credentials from the provider catalog; explicit fields, environment references, and supported SecretRef objects retain their existing resolution. `qmd.embedding.dimension` defaults to `1536`; set it to match your embedding model.
+`qmd.embedding.model` and `qmd.expansion.model` are required. The two Jev endpoints are optional and independent: `qmd.jev` serves QMD search only; plugin `decisionModel` serves the [optional routing gate](#decision-gate) and automatic candidate selection when no host Decision model is selected, as well as the manual relation importer. Each endpoint, when present, requires a nonempty `model`; `baseUrl` and `apiKey` are optional. The example's `bifrost` and `typesafe` providers must already exist in OpenClaw's provider configuration. `provider/model` resolves endpoints and credentials from the provider catalog; explicit fields, environment references, and supported SecretRef objects retain their existing resolution. `qmd.embedding.dimension` defaults to `1536`; set it to match your embedding model.
 
 Automatic selection first checks the invoking agent's host `decisionModel` string, then `agents.defaults.decisionModel`, then the plugin's endpoint object above. An explicit empty or whitespace-only agent string suppresses the global default and permits the plugin route; an absent, null, or non-string agent value inherits a nonempty global string. A host-only setup may omit plugin `decisionModel`; a plugin-only setup needs no host Decision selection. Without either route, dynamic selection is skipped. Every host call carries the owning `agentId`, including when the model is inherited globally. Once the host route is selected, unavailable providers, timeouts, malformed answers, and errors skip dynamic context without trying the plugin endpoint or conversational model.
 
@@ -209,7 +210,7 @@ After rebuilding an existing linked installation, use `openclaw plugins reload s
 
 Continue using your agent normally. By default, dynamic routing applies to agent `main` in direct chats, uses recent conversation context, and injects up to **8 skills**.
 
-Automatic skill routing requires at least `routing.minTriggerChars` characters in the trimmed current request (default `5`, positive integer). Length uses JavaScript UTF-16 code units; most Chinese characters count as one. The check runs before adding conversation history, so earlier messages cannot make a short current request pass. Short requests keep static working-set guidance and access to manual skill tools. A successful manual load in a nonblank short request counts toward Review at the end of that turn. Set `routing.minTriggerChars` to `1` to allow single-character requests; blank input remains excluded.
+By default, automatic skill routing requires at least `routing.minTriggerChars` characters in the trimmed current request (default `5`, positive integer). Length uses JavaScript UTF-16 code units, so most Chinese characters count as one. Requests below this limit keep static working-set guidance and access to manual skill tools. A successful manual load in a nonblank short request counts toward Review at the end of that turn. Set `routing.minTriggerChars` to `1` to allow single-character requests. Blank input always skips dynamic routing.
 
 To change scope or limits, merge a routing fragment into the plugin configuration:
 
@@ -224,7 +225,29 @@ To change scope or limits, merge a routing fragment into the plugin configuratio
 }
 ```
 
-Set `routing.skills.maxInjectedSkills: 0` to skip automatic skill discovery, relation scoring and dynamic injection. Static working-set guidance and the three agent tools remain available.
+Set `routing.skills.maxInjectedSkills: 0` to skip the Decision gate, automatic skill discovery, relation scoring and dynamic injection. Static working-set guidance and the three agent tools remain available.
+
+#### Decision gate
+
+Enable `routing.decisionGate.enabled` to ask whether a reusable skill or playbook could help before searching. The gate can admit a short follow-up such as `繼續` when the recent conversation describes pending work. A score below `threshold` skips dynamic routing and preserves the static working set. A score equal to or above it starts ordinary candidate discovery and selection.
+
+```json5
+{
+  routing: {
+    decisionGate: { enabled: true },
+  },
+}
+```
+
+| Setting under `routing.decisionGate` | Default | Accepted values and behavior                                                                                                            |
+| ------------------------------------ | ------- | --------------------------------------------------------------------------------------------------------------------------------------- |
+| `enabled`                            | `false` | Boolean. When disabled or omitted, routing uses `minTriggerChars` directly.                                                             |
+| `threshold`                          | `0.5`   | Finite number from 0 to 1 inclusive. Minimum probability needed to start discovery.                                                     |
+| `timeoutMs`                          | `1500`  | Integer from 100 to 30,000 ms. This budget is separate from skill search and selection.                                                 |
+| `minChars`                           | `2`     | Positive integer. Requests shorter than this many trimmed UTF-16 code units skip the gate and dynamic routing.                          |
+| `contextTurns`                       | `2`     | Integer from 0 to 5. Number of preceding sanitized user or assistant messages included as evidence. Zero sends only the latest request. |
+
+The gate sends up to 4,000 UTF-16 code units of the latest request and up to 500 per preceding message. Same-turn prompt rebuilds share one gate call. The gate uses the same Decision model precedence as candidate selection, and an eligible turn can make a separate candidate selection call after it passes. If the gate is unavailable, reaches its deadline, returns an invalid answer, or encounters a provider error, the original `minTriggerChars` rule applies. Hook, turn, and lifecycle cancellation stop dynamic routing.
 
 ### Agent tools
 
@@ -310,7 +333,7 @@ The full accepted schema is in [`openclaw.plugin.json`](openclaw.plugin.json). C
 
 | Setting                                     | Default                       | Effect                                                                                                     |
 | ------------------------------------------- | ----------------------------- | ---------------------------------------------------------------------------------------------------------- |
-| `decisionModel`                             | omitted                       | TypeSafe endpoint for plugin selection and manual relation classification; no QMD inheritance.             |
+| `decisionModel`                             | omitted                       | TypeSafe endpoint for the routing gate, candidate selection and manual relation classification.            |
 | `qmd.jev`                                   | omitted                       | QMD-only endpoint; native QMD expansion/environment fallbacks still apply.                                 |
 | `routing.scope.agents` / `chatTypes`        | `["main"]` / `["direct"]`     | Select eligible agents and chat types. Optional allowed/denied chat-ID lists further restrict scope.       |
 | `routing.queryMode`                         | `"recent"`                    | Choose `message`, `recent`, or `full` query context; `routing.contextWindow` bounds recent history.        |

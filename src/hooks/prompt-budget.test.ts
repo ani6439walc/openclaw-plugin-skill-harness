@@ -10,6 +10,7 @@ import type { OpenClawPluginApi } from "../../api.js";
 import { logger } from "../../api.js";
 import { resolveConfig } from "../config.js";
 import * as skillInventory from "../skills/index.js";
+import * as relationGraph from "../skills/relation-graph.js";
 import { StatsAggregator } from "../stats/index.js";
 import { SessionTracker } from "../session/tracker.js";
 import { createHookHandlers } from "./index.js";
@@ -140,7 +141,12 @@ function fixture(existingRoot?: string) {
   );
   const tracker = SessionTracker.create(root);
   let config = resolveConfig({});
-  const search = vi.fn(async () => []);
+  const search = vi.fn<NonNullable<HookDeps["qmdSkillIndex"]>["search"]>(
+    async () => [],
+  );
+  const evaluate = vi.fn<OpenClawPluginApi["runtime"]["decisions"]["evaluate"]>(
+    async () => gateResponse(0.5),
+  );
   const selector = vi.fn<NonNullable<HookDeps["routingSelector"]>>(
     async () => selected,
   );
@@ -164,9 +170,10 @@ function fixture(existingRoot?: string) {
   const turnAssociations = new TurnAssociationRegistry();
   const handlers = createHookHandlers({
     api: {
-      config: {},
+      config: { agents: { defaults: { decisionModel: "fixture/decision" } } },
       lifecycle: { signal: lifecycle.signal },
       runtime: {
+        decisions: { evaluate },
         state: { resolveStateDir: () => root },
         agent: {
           resolveAgentWorkspaceDir: () => workspace,
@@ -215,6 +222,7 @@ function fixture(existingRoot?: string) {
     root,
     tracker,
     search,
+    evaluate,
     selector,
     lifecycle,
     getWorkingSetSkills,
@@ -227,6 +235,275 @@ function fixture(existingRoot?: string) {
     },
   };
 }
+
+function gateResponse(probabilityTrue: number) {
+  return {
+    status: "ok" as const,
+    provenance: {
+      providerId: "fixture",
+      rubricVersion: "1",
+      runtimeGeneration: "test",
+    },
+    result: {
+      model: "fixture/decision",
+      answers: {
+        needs_skill_routing: { type: "boolean" as const, probabilityTrue },
+      },
+    },
+  };
+}
+
+describe("prompt routing Decision gate", () => {
+  function gateFixture(settings: Record<string, unknown> = {}) {
+    const f = fixture();
+    f.setConfig(
+      resolveConfig({
+        routing: {
+          decisionGate: { enabled: true, timeoutMs: 100 },
+          ...settings,
+        },
+      }),
+    );
+    return f;
+  }
+
+  function request(text: string, id = "gate-admission") {
+    return { ...event, currentUserMessage: text, currentUserMessageId: id };
+  }
+
+  it.each([undefined, false])(
+    "keeps the existing length rule with enabled=%s",
+    async (enabled) => {
+      const f = fixture();
+      if (enabled !== undefined)
+        f.setConfig(resolveConfig({ routing: { decisionGate: { enabled } } }));
+      const short = await f.handlers.onBeforePromptBuild(request("繼續"), ctx);
+      expect(short?.appendSystemContext).toContain("<working_set_skills>");
+      expect(short?.prependContext).toBeUndefined();
+      expect(f.search).not.toHaveBeenCalled();
+      await f.handlers.onBeforePromptBuild(request("fixture", "next"), {
+        ...ctx,
+        runId: "next",
+      });
+      expect(f.search).toHaveBeenCalledOnce();
+      expect(f.evaluate).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    ["  修  ", {}],
+    ["fixture", { skills: { maxInjectedSkills: 0 } }],
+  ] as const)(
+    "skips the gate and keeps static skills for %j / %j",
+    async (text, settings) => {
+      const f = gateFixture(settings);
+      const result = await f.handlers.onBeforePromptBuild(request(text), ctx);
+      expect(result?.appendSystemContext).toContain("<working_set_skills>");
+      expect(result?.prependContext).toBeUndefined();
+      expect(f.evaluate).not.toHaveBeenCalled();
+      expect(f.search).not.toHaveBeenCalled();
+      expect(emitAgentEvent).not.toHaveBeenCalled();
+    },
+  );
+
+  it("routes a short contextual request when the score meets the threshold", async () => {
+    const f = gateFixture();
+    f.search.mockImplementation(async () => {
+      expect(f.evaluate).toHaveBeenCalledOnce();
+      return [{ name: "fixture", score: 0.9, semanticScore: 0.9 }];
+    });
+    const result = await f.handlers.onBeforePromptBuild(
+      {
+        ...request("繼續"),
+        messages: [
+          { role: "user", content: "use fixture" },
+          { role: "assistant", content: "ready to apply the fixture" },
+          { role: "user", content: "繼續" },
+        ],
+      },
+      ctx,
+    );
+    expect(f.search).toHaveBeenCalledOnce();
+    expect(f.search).toHaveBeenCalledWith(
+      expect.objectContaining({ query: "繼續" }),
+    );
+    expect(f.selector).toHaveBeenCalledOnce();
+    expect(result?.prependContext).toContain('<skill name="fixture">');
+  });
+
+  it("keeps chitchat out of discovery, pipeline events and routing persistence", async () => {
+    const f = gateFixture();
+    f.evaluate.mockResolvedValue(gateResponse(0.49));
+    const merge = vi.spyOn(f.tracker, "mergeTurnAndPersist");
+    const graph = vi.spyOn(relationGraph, "createRelationGraphResolver");
+    const debug = vi.spyOn(logger, "debug");
+    const result = await f.handlers.onBeforePromptBuild(
+      request("Hello fixture!"),
+      ctx,
+    );
+    expect(result?.appendSystemContext).toContain("<working_set_skills>");
+    expect(result?.prependContext).toBeUndefined();
+    expect(f.evaluate).toHaveBeenCalledOnce();
+    expect(f.search).not.toHaveBeenCalled();
+    expect(f.selector).not.toHaveBeenCalled();
+    expect(graph).not.toHaveBeenCalled();
+    expect(emitAgentEvent).not.toHaveBeenCalled();
+    expect(merge).not.toHaveBeenCalled();
+    expect(
+      f.tracker.getCurrentState(ctx.sessionId)?.inputSkillDiscovery,
+    ).toBeUndefined();
+    expect(debug).toHaveBeenCalledWith(
+      expect.stringMatching(
+        /^routing Decision gate skipped probability=0\.49 threshold=0\.5 durationMs=\d+$/,
+      ),
+    );
+  });
+
+  it.each(["unavailable", "provider error", "invalid output", "deadline"])(
+    "uses the legacy length rule after gate %s",
+    async (failure) => {
+      const f = gateFixture();
+      if (failure === "deadline")
+        vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+      for (const [text, routes] of [
+        ["修好", false],
+        ["fix fixture", true],
+      ] as const) {
+        const host = deferred(gateResponse(0.1));
+        if (failure === "unavailable")
+          f.evaluate.mockResolvedValueOnce({
+            status: "unavailable",
+            reason: "transport",
+          });
+        else if (failure === "provider error")
+          f.evaluate.mockRejectedValueOnce(new Error("provider error"));
+        else if (failure === "invalid output")
+          f.evaluate.mockResolvedValueOnce(gateResponse(NaN));
+        else f.evaluate.mockReturnValueOnce(host.promise);
+        const pending = f.handlers.onBeforePromptBuild(request(text, text), {
+          ...ctx,
+          runId: text,
+        });
+        if (failure === "deadline") {
+          const callCount = routes ? 2 : 1;
+          await until(() => f.evaluate.mock.calls.length === callCount);
+          await vi.advanceTimersByTimeAsync(100);
+          expect(f.evaluate.mock.calls[callCount - 1][1].signal.aborted).toBe(
+            true,
+          );
+        }
+        const result = await pending;
+        expect(result?.appendSystemContext).toContain("<working_set_skills>");
+        if (routes) {
+          expect(result?.prependContext).toContain('<skill name="fixture">');
+          expect(f.search).toHaveBeenCalledOnce();
+        } else {
+          expect(result?.prependContext).toBeUndefined();
+          expect(f.search).not.toHaveBeenCalled();
+          expect(emitAgentEvent).not.toHaveBeenCalled();
+        }
+        host.resolve(gateResponse(0.1));
+      }
+      expect(f.evaluate).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it.each(["legacy", "native"] as const)(
+    "shares one gate result across concurrent and later %s rebuilds",
+    async (kind) => {
+      const f = gateFixture();
+      const host = deferred(gateResponse(0.49));
+      f.evaluate.mockReturnValue(host.promise);
+      const admitted = {
+        ...request("Hello fixture!"),
+        currentUserMessageId: kind === "native" ? "shared" : undefined,
+      };
+      const first = f.handlers.onBeforePromptBuild(admitted, ctx);
+      await until(() => f.evaluate.mock.calls.length === 1);
+      const second = f.handlers.onBeforePromptBuild(admitted, {
+        ...ctx,
+        runId: kind === "native" ? "rebuild" : ctx.runId,
+      });
+      await until(() => f.getWorkingSetSkills.mock.calls.length === 2);
+      host.resolve(gateResponse(0.49));
+      const later = await Promise.all([first, second]);
+      later.push(await f.handlers.onBeforePromptBuild(admitted, ctx));
+      for (const result of later) {
+        expect(result?.appendSystemContext).toContain("<working_set_skills>");
+        expect(result?.prependContext).toBeUndefined();
+      }
+      expect(f.evaluate).toHaveBeenCalledOnce();
+      expect(f.search).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["hook", "lifecycle", "superseded", "host AbortError"])(
+    "stops routing without a length fallback after %s cancellation",
+    async (source) => {
+      const f = gateFixture();
+      const host = deferred(gateResponse(0.5));
+      let hookActive = true;
+      f.evaluate.mockReturnValue(host.promise);
+      if (source === "host AbortError")
+        f.evaluate.mockRejectedValueOnce(
+          new DOMException("cancelled", "AbortError"),
+        );
+      const pending = f.handlers.onBeforePromptBuild(request("fixture"), {
+        ...ctx,
+        hookInvocation: {
+          assertActive: () => {
+            if (!hookActive) throw new Error("hook expired");
+          },
+        },
+      });
+      await until(() => f.evaluate.mock.calls.length > 0);
+      if (source === "hook") {
+        hookActive = false;
+        expect(f.evaluate.mock.calls[0][1].assertCurrent).toThrow(
+          "hook expired",
+        );
+      } else if (source === "lifecycle") {
+        f.lifecycle.abort();
+      } else if (source === "superseded") {
+        await f.handlers.onBeforePromptBuild(request("a", "new"), {
+          ...ctx,
+          runId: "next",
+        });
+      }
+      const result = await pending;
+      expect(result?.appendSystemContext).toContain("<working_set_skills>");
+      expect(result?.prependContext).toBeUndefined();
+      if (source !== "host AbortError")
+        expect(f.evaluate.mock.calls[0][1].signal.aborted).toBe(true);
+      host.resolve(gateResponse(0.5));
+      expect(f.search).not.toHaveBeenCalled();
+      expect(f.selector).not.toHaveBeenCalled();
+      expect(emitAgentEvent).not.toHaveBeenCalled();
+    },
+  );
+
+  it("keeps the full search and selector budgets after a slow gate", async () => {
+    const f = gateFixture();
+    const host = deferred(gateResponse(0.5));
+    const search = deferred<[]>([]);
+    const selection = deferred(selected);
+    f.evaluate.mockReturnValue(host.promise);
+    f.search.mockReturnValue(search.promise);
+    f.selector.mockReturnValue(selection.promise);
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    const pending = f.handlers.onBeforePromptBuild(request("fixture"), ctx);
+    await until(() => f.evaluate.mock.calls.length > 0);
+    await vi.advanceTimersByTimeAsync(90);
+    host.resolve(gateResponse(0.5));
+    await until(() => f.search.mock.calls.length > 0);
+    await vi.advanceTimersByTimeAsync(14_999);
+    search.resolve([]);
+    await until(() => f.selector.mock.calls.length > 0);
+    await vi.advanceTimersByTimeAsync(4_999);
+    selection.resolve(selected);
+    expect((await pending)?.prependContext).toContain('<skill name="fixture">');
+  });
+});
 
 type Handler = (
   event: PluginHookBeforePromptBuildEvent,
@@ -2900,9 +3177,23 @@ describe("prompt routing deadlines", () => {
     expect(promptRoutingBudgetMs(config.routing)).toBe(6_500);
     config.routing.skills.maxInjectedSkills = 1;
     config.routing.timeoutMs = 60_000;
+    expect(promptRoutingBudgetMs(config.routing)).toBe(121_500);
+    expect(MAX_PROMPT_HOOK_TIMEOUT_MS).toBe(151_500);
+    config.routing.decisionGate = {
+      ...config.routing.decisionGate,
+      enabled: true,
+      timeoutMs: 30_000,
+    };
     expect(promptRoutingBudgetMs(config.routing)).toBe(
       MAX_PROMPT_HOOK_TIMEOUT_MS,
     );
+    expect(promptRoutingBudgetMs(config.routing, "pipeline")).toBe(121_500);
+    config.routing.skills.maxInjectedSkills = 0;
+    expect(promptRoutingBudgetMs(config.routing)).toBe(61_500);
+    const defaultEnabled = resolveConfig({
+      routing: { decisionGate: { enabled: true } },
+    });
+    expect(promptRoutingBudgetMs(defaultEnabled.routing)).toBe(23_000);
   });
 
   it("retains context after 12-second retrieval through the installed host", async () => {

@@ -28,7 +28,7 @@ interface BooleanQuestion {
   instructions: string;
   criteria: { true: string; false: string };
 }
-interface SelectionBatch extends DecisionBatch {
+export interface BooleanDecisionBatch extends DecisionBatch {
   state: Record<string, DecisionEntry>;
   questions: Record<string, BooleanQuestion>;
 }
@@ -40,7 +40,9 @@ function booleanQuestion(
   return { type: "boolean", instructions, criteria };
 }
 
-export function buildSelectionBatch(params: SelectionInput): SelectionBatch {
+export function buildSelectionBatch(
+  params: SelectionInput,
+): BooleanDecisionBatch {
   const state: Record<string, DecisionEntry> = {
     latest_message: params.latest,
   };
