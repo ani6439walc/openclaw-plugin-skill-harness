@@ -11,6 +11,7 @@ import path from "node:path";
 import type { OpenClawPluginApi } from "../../api.js";
 import { logger, setApiLogger, resetApiLogger } from "../../api.js";
 import { resolveConfig } from "../config.js";
+import type { JevUnifiedRoutingParams } from "../classification/index.js";
 import type { QMDStore } from "@wei840222/qmd";
 import {
   createHookHandlers,
@@ -293,7 +294,7 @@ describe("createHookHandlers tracking guards", () => {
         },
         {
           config: () =>
-            resolveConfig({ routing: { skills: { maxInjectedSkills: 0 } } }),
+            resolveConfig({ routing: { skills: { search: { limit: 0 } } } }),
           tracker,
           statsAggregator: StatsAggregator.create(root),
           turnAssociations,
@@ -1951,7 +1952,7 @@ description: Navigate Tokyo.
         {
           config: () =>
             resolveConfig({
-              routing: { skills: { maxInjectedSkills: limit } },
+              routing: { skills: { search: { limit } } },
               review: {
                 enabled: true,
                 model: "fixture/review",
@@ -3839,14 +3840,14 @@ describe("createHookHandlers topic switch flow", () => {
           injected: false,
         })),
       }));
-      const relatedSettings = { relevanceThreshold: threshold };
+      const rerank = { relatedRelevanceThreshold: threshold };
       const { handlers, record } = createTopicFlowHarness({
         historicalIntents: [],
         dataRoot,
         classifier,
         configRaw: {
           routing: {
-            skills: { related: relatedSettings, maxInjectedSkills: 1 },
+            skills: { rerank, search: { limit: 1 } },
           },
         },
         api: {
@@ -3888,7 +3889,7 @@ describe("createHookHandlers topic switch flow", () => {
         if (injected) expect(serialized).toContain("Original author guidance");
         if (liveUpdate) {
           for (const nextThreshold of [0.6, 0.9]) {
-            relatedSettings.relevanceThreshold = nextThreshold;
+            rerank.relatedRelevanceThreshold = nextThreshold;
             const updated = await handlers.onBeforePromptBuild(
               {
                 prompt: "candidate-target",
@@ -3964,7 +3965,7 @@ describe("createHookHandlers topic switch flow", () => {
       historicalIntents: [],
       dataRoot,
       classifier,
-      configRaw: { routing: { skills: { maxInjectedSkills: 3 } } },
+      configRaw: { routing: { skills: { search: { limit: 3 } } } },
       api: {
         runtime: {
           state: { resolveStateDir: () => path.join(tmp, "state") },
@@ -4176,9 +4177,11 @@ describe("createHookHandlers topic switch flow", () => {
 
   it("short-circuits with 0 subagent calls when candidate pool is empty", async () => {
     const classifier = vi.fn();
+    const search = vi.fn();
     const { handlers, record } = createTopicFlowHarness({
       historicalIntents: [],
       classifier,
+      qmdSkillIndex: { search },
     });
 
     const result = await handlers.onBeforePromptBuild(event, ctx);
@@ -4198,7 +4201,7 @@ describe("createHookHandlers topic switch flow", () => {
     );
   });
 
-  it("short-circuits with 0 subagent calls when maxInjectedSkills is 0", async () => {
+  it("short-circuits with 0 subagent calls when routing.skills.search.limit is 0", async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "hook-max-zero-"));
     const workspace = path.join(tmp, "workspace");
     const state = path.join(tmp, "state");
@@ -4209,13 +4212,15 @@ describe("createHookHandlers topic switch flow", () => {
     );
 
     const classifier = vi.fn();
+    const search = vi.fn();
     const { handlers } = createTopicFlowHarness({
       historicalIntents: [],
       classifier,
+      qmdSkillIndex: { search },
       configRaw: {
         routing: {
           skills: {
-            maxInjectedSkills: 0,
+            search: { limit: 0 },
           },
         },
       },
@@ -4237,13 +4242,14 @@ describe("createHookHandlers topic switch flow", () => {
       );
 
       expect(classifier).not.toHaveBeenCalled();
+      expect(search).not.toHaveBeenCalled();
       expect(result?.prependContext).toBeUndefined();
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
   });
 
-  it("truncates selected skills to maxInjectedSkills", async () => {
+  it("truncates selected skills to routing.skills.search.limit", async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "hook-cap-trunc-"));
     const workspace = path.join(tmp, "workspace");
     const state = path.join(tmp, "state");
@@ -4260,13 +4266,20 @@ describe("createHookHandlers topic switch flow", () => {
       confidence: 0.9,
     });
 
+    const search = vi.fn().mockResolvedValue(
+      Array.from({ length: 10 }, (_, i) => ({
+        name: "cap-skill-" + (i + 1),
+        score: 0.8,
+        semanticScore: 0.8,
+      })),
+    );
     const { handlers } = createTopicFlowHarness({
       historicalIntents: [],
       classifier,
       configRaw: {
         routing: {
           skills: {
-            maxInjectedSkills: 4,
+            search: { limit: 4 },
           },
         },
       },
@@ -4276,15 +4289,7 @@ describe("createHookHandlers topic switch flow", () => {
           agent: { resolveAgentWorkspaceDir: () => workspace },
         },
       } as unknown as Partial<OpenClawPluginApi>,
-      qmdSkillIndex: {
-        search: vi.fn().mockResolvedValue(
-          Array.from({ length: 10 }, (_, i) => ({
-            name: "cap-skill-" + (i + 1),
-            score: 0.8,
-            semanticScore: 0.8,
-          })),
-        ),
-      },
+      qmdSkillIndex: { search },
     });
 
     try {
@@ -4296,6 +4301,9 @@ describe("createHookHandlers topic switch flow", () => {
         ctx,
       );
 
+      expect(search).toHaveBeenCalledWith(
+        expect.objectContaining({ limit: 20 }),
+      );
       expect(classifier).toHaveBeenCalledOnce();
       expect(result?.prependContext).toContain('<skill name="cap-skill-1">');
       expect(result?.prependContext).toContain('<skill name="cap-skill-4">');
@@ -4496,6 +4504,80 @@ describe("createHookHandlers topic switch flow", () => {
         }),
       );
     } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("orders the routing pool by fused RRF after filtering only QMD semantic scores", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "hook-rrf-"));
+    const homedir = vi
+      .spyOn(os, "homedir")
+      .mockReturnValue(path.join(tmp, "home"));
+    try {
+      const workspace = path.join(tmp, "workspace");
+      for (const name of ["react", "react-helper", "gamma", "excluded"]) {
+        writeSkill(path.join(workspace, "skills"), name, name);
+      }
+      const search = vi.fn().mockResolvedValue([
+        { name: "excluded", score: 0.2, semanticScore: 0.2 },
+        { name: "react-helper", score: 0.1, semanticScore: 0.2 },
+        { name: "gamma", score: 0.123, semanticScore: 0.99 },
+        { name: "react", score: 0.05, semanticScore: 0.9 },
+      ]);
+      const classifier = vi.fn(async (_params: JevUnifiedRoutingParams) => ({
+        skills: ["react"],
+        confidence: 0.9,
+        reason: "fixture",
+      }));
+      const { handlers, record, emitAgentEvent } = createTopicFlowHarness({
+        historicalIntents: [],
+        classifier,
+        qmdSkillIndex: { search },
+        configRaw: {
+          skills: { search: { collectionWeights: { nameMatch: 5 } } },
+          routing: { skills: { search: { limit: 1, minCandidateScore: 0.8 } } },
+        },
+        api: {
+          runtime: {
+            state: { resolveStateDir: () => path.join(tmp, "state") },
+            agent: { resolveAgentWorkspaceDir: () => workspace },
+          },
+        } as unknown as Partial<OpenClawPluginApi>,
+      });
+      await handlers.onBeforePromptBuild(
+        {
+          prompt: "react",
+          messages: [{ role: "user", content: "react" }],
+        } as never,
+        ctx,
+      );
+      expect(search).toHaveBeenCalledWith(
+        expect.objectContaining({ limit: 5 }),
+      );
+      const batch = classifier.mock.lastCall![0];
+      expect(batch.candidateSkills?.map(({ name }) => name)).toEqual([
+        "react",
+        "gamma",
+        "react-helper",
+      ]);
+      expect(batch.candidateSources).toEqual({
+        react: ["name-match", "direct-retrieval"],
+        gamma: ["direct-retrieval"],
+        "react-helper": ["name-match"],
+      });
+      expect(
+        record.mock.lastCall![1].current.inputSkillDiscovery,
+      ).toMatchObject({
+        retrievalCandidates: 2,
+        retrievalSemanticScores: [0.2, 0.2, 0.99, 0.9],
+      });
+      expect(
+        emittedPipelineEvents(emitAgentEvent).find(
+          (entry) => entry.data.phase === "search",
+        )?.data,
+      ).toMatchObject({ confidence: 0.99 });
+    } finally {
+      homedir.mockRestore();
       fs.rmSync(tmp, { recursive: true, force: true });
     }
   });

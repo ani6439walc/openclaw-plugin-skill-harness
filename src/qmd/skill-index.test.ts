@@ -1,4 +1,4 @@
-import { resolveConfig } from "../config.js";
+import { DEFAULT_SKILL_SEARCH, resolveConfig } from "../config.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createBackgroundRunner } from "../subagent-runtime.js";
 import {
@@ -91,7 +91,8 @@ const qmdConfig: ResolvedQmdConfig = {
   },
   skills: {
     search: {
-      collectionWeights: { meta: 2, body: 1, references: 0.5 },
+      ...DEFAULT_SKILL_SEARCH,
+      collectionWeights: { nameMatch: 4, meta: 2, body: 1, references: 0.5 },
     },
   },
 };
@@ -1354,7 +1355,8 @@ describe("createSkillQmdIndex", () => {
       expansion: { ...qmdConfig.expansion, model: "other-expand-model" },
       skills: {
         search: {
-          collectionWeights: { meta: 3, body: 2, references: 1 },
+          ...DEFAULT_SKILL_SEARCH,
+          collectionWeights: { nameMatch: 4, meta: 3, body: 2, references: 1 },
         },
       },
     };

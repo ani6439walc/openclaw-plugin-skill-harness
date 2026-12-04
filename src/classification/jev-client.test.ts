@@ -50,7 +50,7 @@ describe("runJevUnifiedRouting", () => {
         },
         "skill_markdown-formatter": {
           type: "noul",
-          noul: 0.3,
+          noul: 0.69,
         },
       },
     });
@@ -63,7 +63,7 @@ describe("runJevUnifiedRouting", () => {
       api: dummyApi,
       config: resolveConfig({
         routing: {
-          skills: { maxInjectedSkills: 2 },
+          skills: { search: { limit: 2 }, rerank: { relevanceThreshold: 0.7 } },
         },
       }),
       agentId: "main",
@@ -271,7 +271,7 @@ describe("runJevUnifiedRouting", () => {
     });
     const result = await runJevUnifiedRouting({
       api: dummyApi,
-      config: resolveConfig({ routing: { skills: { maxInjectedSkills: 1 } } }),
+      config: resolveConfig({ routing: { skills: { search: { limit: 1 } } } }),
       agentId: "main",
       latest: "format documentation",
       modelRef: { provider: "typesafe", model: "jev-latest" },
@@ -372,7 +372,7 @@ describe("runJevUnifiedRouting", () => {
         api: dummyApi,
         config: resolveConfig({
           routing: {
-            skills: { maxInjectedSkills: 2 },
+            skills: { search: { limit: 2 } },
           },
         }),
         agentId: "main",
@@ -387,7 +387,7 @@ describe("runJevUnifiedRouting", () => {
     }
   });
 
-  it("respects maxInjectedSkills and sorts descending by probability", async () => {
+  it("respects routing.skills.search.limit and sorts descending by probability", async () => {
     const skills: AvailableSkill[] = [
       { name: "skill-1", location: "/1", description: "Skill 1" },
       { name: "skill-2", location: "/2", description: "Skill 2" },
@@ -412,7 +412,7 @@ describe("runJevUnifiedRouting", () => {
       api: dummyApi,
       config: resolveConfig({
         routing: {
-          skills: { maxInjectedSkills: 2 },
+          skills: { search: { limit: 2 } },
         },
       }),
       agentId: "main",

@@ -64,7 +64,7 @@ flowchart TD
 ### Before a reply
 
 1. Add skill-discovery guidance and the configured static working-set descriptions. Automatic workspace/workshop additions can be controlled separately.
-2. For eligible agents and chats, check the current request length or the opt-in Decision gate. When admitted, combine typo-aware skill name matching with QMD search over the configured conversation context.
+2. For eligible agents and chats, check the current request length or the opt-in Decision gate. When admitted, rank typo-aware skill name matches and QMD metadata, body and reference hits with weighted reciprocal rank fusion (RRF). QMD query expansion can use the configured conversation context.
 3. Deduplicate the retrieved skills. If the graph has usable evidence, expand one bounded hop from the original matches. A nonempty pool gets at most one Decision evaluation with a question for each skill and each eligible relation.
 4. Inject selected skill descriptions up to the configured limit. Include a relation hint only when its anchor skill was selected and the relation meets its own relevance threshold.
 5. The agent loads a skill or one of its reference files through `skill_view`.
@@ -220,12 +220,17 @@ To change scope or limits, merge a routing fragment into the plugin configuratio
     minTriggerChars: 5,
     scope: { agents: ["main"], chatTypes: ["direct"] },
     queryMode: "recent",
-    skills: { maxInjectedSkills: 8 },
+    skills: {
+      search: { limit: 8, minCandidateScore: 0.6 },
+      rerank: { relevanceThreshold: 0.6, relatedRelevanceThreshold: 0.8 },
+    },
   },
 }
 ```
 
-Set `routing.skills.maxInjectedSkills: 0` to skip the Decision gate, automatic skill discovery, relation scoring and dynamic injection. Static working-set guidance and the three agent tools remain available.
+Set `routing.skills.search.limit: 0` to skip the Decision gate, automatic skill discovery, relation scoring and dynamic injection. Static working-set guidance and the three agent tools remain available. The QMD retrieval cap is five times the injection limit. Routing applies `routing.skills.search.minCandidateScore` to QMD semantic scores before fusion. Name matches qualify through their own Jaccard threshold, and up to eight of the highest-ranked original candidates seed the relation expansion.
+
+Before upgrading an existing configuration, move name-matching options to `skills.search.nameMatch` and use the `routing.skills.search` and `routing.skills.rerank` blocks above. The strict manifest rejects retired keys.
 
 #### Decision gate
 
@@ -260,11 +265,11 @@ Agents can use these tools even when automatically selected guidance is insuffic
 
 All three tools return the same JSON payload as rendered text for direct calls and as structured results for Code Mode, including tool-reported errors.
 
-| Tool           | Inputs and purpose                                                                                                                                                                                                                                                                                                                                                                                 |
-| -------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `skill_list`   | Lists visible skills. `offset` defaults to 0; `limit` defaults to 150, maximum 500. Optional `show_stats` and `show_related` default to false. Follow pagination for larger catalogs.                                                                                                                                                                                                              |
-| `skill_search` | Requires `query`; hybrid-searches metadata, bodies and references. `limit` defaults to 20, maximum 100. `show_evidence` and `show_related` default to true (each skill includes up to 3 top-ranked `related_skills` plus `related_skills_total`; pass `show_related: false` to omit them, or use `skill_view` for all relations); `show_stats` defaults to false. Returns `skills`, without paths. |
-| `skill_view`   | Requires `name`; loads the skill document. Optional `file_path` loads a relative support file under `references/`, `templates/`, `scripts/`, `assets/`, or `examples/`.                                                                                                                                                                                                                            |
+| Tool           | Inputs and purpose                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| -------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `skill_list`   | Lists visible skills. `offset` defaults to 0; `limit` defaults to 150, maximum 500. Optional `show_stats` and `show_related` default to false. Follow pagination for larger catalogs.                                                                                                                                                                                                                                              |
+| `skill_search` | Requires `query`; ranks typo-aware name matches and QMD hits from metadata, bodies and references. `limit` defaults to 20, maximum 100. `show_evidence` and `show_related` default to true (each skill includes up to 3 top-ranked `related_skills` plus `related_skills_total`; pass `show_related: false` to omit them, or use `skill_view` for all relations); `show_stats` defaults to false. Returns `skills`, without paths. |
+| `skill_view`   | Requires `name`; loads the skill document. Optional `file_path` loads a relative support file under `references/`, `templates/`, `scripts/`, `assets/`, or `examples/`.                                                                                                                                                                                                                                                            |
 
 Example tool arguments:
 
@@ -273,6 +278,8 @@ Example tool arguments:
 ```
 
 Pass those arguments to `skill_search`, then use a returned name in `skill_view`, for example `{ "name": "your-operations-skill" }`.
+
+Both entry points use `skills.search.nameMatch` and `skills.search.collectionWeights`. The tool searches the supplied query, offers detected skill terms to the query expander, and ranks all visible hits using RRF. Queries use no history or routing score cutoff. If the index is unavailable, the tool returns name matches with `degraded: "index-unavailable"` when any qualify. With no name matches, it returns `success: false` and `error: "skill search index is not ready"`.
 
 ### Enable review
 
@@ -316,7 +323,7 @@ To customize the XML injection threshold, set:
 
 ```json5
 {
-  routing: { skills: { related: { relevanceThreshold: 0.8 } } },
+  routing: { skills: { rerank: { relatedRelevanceThreshold: 0.8 } } },
 }
 ```
 
@@ -328,7 +335,7 @@ The same Decision call also scores whether each graph relation, its reason and b
 
 The shared Decision state exposes `skill_candidates` with names, descriptions, discovery sources and `relation_ids`, plus `skill_relation_evidence` with stable question IDs such as `relation_0`, anchor, direction, endpoint descriptions and relation reasons. Questions point to these entries so candidate provenance and the scored relation are explicit. Background endpoints remain outside `skill_candidates` unless independently discovered.
 
-Only relations scoring at least `routing.skills.related.relevanceThreshold` (default `0.8`, inclusive range `0`–`1`) are rendered as `<relation>` children inside the final injected anchor skill's XML. Each child preserves `from`, `to`, type and relation reason. Scores stay in optional session/event diagnostics. Relation scores never change skill scores, routing confidence or injection caps. A related endpoint is not automatically loaded, and the prompt does not claim that prerequisites or execution order have been verified. All six relation types remain advisory, including dependency/conflict labels.
+Only relations scoring at least `routing.skills.rerank.relatedRelevanceThreshold` (default `0.8`, inclusive range `0`–`1`) are rendered as `<relation>` children inside the final injected anchor skill's XML. Each child preserves `from`, `to`, type and relation reason. Scores stay in optional session/event diagnostics. Relation scores never change skill scores, routing confidence or injection caps. A related endpoint is not automatically loaded, and the prompt does not claim that prerequisites or execution order have been verified. All six relation types remain advisory, including dependency/conflict labels.
 
 Relation expansion and scoring have no enable switch. The threshold supports live configuration updates and applies consistently to injection diagnostics and XML rendering on subsequent turns. A threshold of `0` allows every scored relation whose anchor is selected. This is separate from the skill selection threshold and the importer’s relation-type classification thresholds. Missing or invalid graphs leave ordinary routing working without relation evidence. Importing a graph remains a separate step; see the [staged import procedure in AGENTS.md](AGENTS.md#advanced-relation-import-procedure).
 
@@ -336,22 +343,23 @@ Relation expansion and scoring have no enable switch. The threshold supports liv
 
 The full accepted schema is in [`openclaw.plugin.json`](openclaw.plugin.json). Common settings below live inside the plugin's `config` object. Host `agents.*.decisionModel` strings are configured outside that object:
 
-| Setting                                     | Default                       | Effect                                                                                                     |
-| ------------------------------------------- | ----------------------------- | ---------------------------------------------------------------------------------------------------------- |
-| `decisionModel`                             | omitted                       | TypeSafe endpoint for the routing gate, candidate selection and manual relation classification.            |
-| `qmd.jev`                                   | omitted                       | QMD-only endpoint; native QMD expansion/environment fallbacks still apply.                                 |
-| `routing.scope.agents` / `chatTypes`        | `["main"]` / `["direct"]`     | Select eligible agents and chat types. Optional allowed/denied chat-ID lists further restrict scope.       |
-| `routing.queryMode`                         | `"recent"`                    | Choose `message`, `recent`, or `full` query context; `routing.contextWindow` bounds recent history.        |
-| `routing.skills.search.minCandidateScore`   | `0.6`                         | Minimum semantic score for a skill candidate.                                                              |
-| `routing.skills.relevanceThreshold`         | `0.6`                         | Minimum Decision score for injecting a skill.                                                              |
-| `routing.skills.related.relevanceThreshold` | `0.8`                         | Minimum relation reference-value score for XML hints; 0–1, live-updatable, selected anchor still required. |
-| `routing.skills.maxInjectedSkills`          | `8`                           | Maximum injected skills. Zero skips automatic discovery and selection.                                     |
-| `routing.timeoutMs`                         | `5000`                        | Selection budget; host Decision caps it at 30,000 ms.                                                      |
-| `qmd.timeoutMs`                             | `15000`                       | QMD request budget. `routing.skills.search.timeoutMs` can override the routing search budget.              |
-| `qmd.indexRefreshIntervalSeconds`           | `300`                         | Background source-check interval; zero disables recurring checks.                                          |
-| `skills.search.collectionWeights`           | meta/body/references: `3/2/1` | Relative collection weights for skill search.                                                              |
-| `review.enabled`                            | `false`                       | Enable automatic skill-relation review.                                                                    |
-| `review.thinking` / `timeoutSeconds`        | `"medium"` / `300`            | Reviewer reasoning level and run budget.                                                                   |
+| Setting                                           | Default                                                           | Effect                                                                                                     |
+| ------------------------------------------------- | ----------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
+| `decisionModel`                                   | omitted                                                           | TypeSafe endpoint for the routing gate, candidate selection and manual relation classification.            |
+| `qmd.jev`                                         | omitted                                                           | QMD-only endpoint; native QMD expansion/environment fallbacks still apply.                                 |
+| `routing.scope.agents` / `chatTypes`              | `["main"]` / `["direct"]`                                         | Select eligible agents and chat types. Optional allowed/denied chat-ID lists further restrict scope.       |
+| `routing.queryMode`                               | `"recent"`                                                        | Choose `message`, `recent`, or `full` query context; `routing.contextWindow` bounds recent history.        |
+| `routing.skills.search.minCandidateScore`         | `0.6`                                                             | Minimum semantic score for a QMD hit to enter the routing pool.                                            |
+| `routing.skills.rerank.relevanceThreshold`        | `0.6`                                                             | Minimum Decision score for injecting a skill.                                                              |
+| `routing.skills.rerank.relatedRelevanceThreshold` | `0.8`                                                             | Minimum relation reference-value score for XML hints; 0–1, live-updatable, selected anchor still required. |
+| `routing.skills.search.limit`                     | `8`                                                               | Maximum injected skills (0–20). QMD recall cap is five times this limit. Zero disables dynamic routing.    |
+| `routing.timeoutMs`                               | `5000`                                                            | Selection budget; host Decision caps it at 30,000 ms.                                                      |
+| `qmd.timeoutMs`                                   | `15000`                                                           | QMD request budget. `routing.skills.search.timeoutMs` can override the routing search budget.              |
+| `qmd.indexRefreshIntervalSeconds`                 | `300`                                                             | Background source-check interval; zero disables recurring checks.                                          |
+| `skills.search.collectionWeights`                 | nameMatch/meta/body/references: `4/3/2/1`                         | Positive RRF weights shared by routing and the search tool.                                                |
+| `skills.search.nameMatch`                         | `{ maxEditDistance: 2, minJaccardScore: 0.5, genericTokens: [] }` | Shared name matching. Edit distance is 0–2, Jaccard is 0–1, and generic tokens suppress one-token matches. |
+| `review.enabled`                                  | `false`                                                           | Enable automatic skill-relation review.                                                                    |
+| `review.thinking` / `timeoutSeconds`              | `"medium"` / `300`                                                | Reviewer reasoning level and run budget.                                                                   |
 
 ## Runtime health and troubleshooting
 

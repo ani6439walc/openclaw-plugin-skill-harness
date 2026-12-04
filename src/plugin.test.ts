@@ -627,7 +627,7 @@ describe("createPlugin", () => {
       agent: {
         events: { registerAgentEventSubscription },
       } as OpenClawPluginApi["agent"],
-      pluginConfig: { routing: { skills: { maxInjectedSkills: 0 } } },
+      pluginConfig: { routing: { skills: { search: { limit: 0 } } } },
     });
     createPlugin(api).register(api);
     expect(registerAgentEventSubscription).toHaveBeenCalledExactlyOnceWith({

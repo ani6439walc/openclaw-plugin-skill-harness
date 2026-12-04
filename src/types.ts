@@ -38,22 +38,20 @@ export type ResolvedRoutingScopeConfig = {
 export type ResolvedScopeConfig = ResolvedRoutingScopeConfig;
 
 export type ResolvedSkillCandidateSearchConfig = {
+  limit: number;
   minCandidateScore: number;
   timeoutMs: number;
 };
 
-export type ResolvedSkillCandidateNameMatchConfig = {
+export type ResolvedSkillNameMatchConfig = {
   maxEditDistance: number;
   minJaccardScore: number;
   genericTokens: string[];
 };
 
 export type ResolvedRoutingSkillsConfig = {
-  related: { relevanceThreshold: number };
   search: ResolvedSkillCandidateSearchConfig;
-  nameMatch: ResolvedSkillCandidateNameMatchConfig;
-  relevanceThreshold: number;
-  maxInjectedSkills: number;
+  rerank: { relevanceThreshold: number; relatedRelevanceThreshold: number };
 };
 
 export type ResolvedSkillCandidatesConfig = ResolvedRoutingSkillsConfig;
@@ -91,10 +89,12 @@ export type ResolvedRoutingConfig = {
 
 export type ResolvedSkillSearchConfig = {
   collectionWeights: {
+    nameMatch: number;
     meta: number;
     body: number;
     references: number;
   };
+  nameMatch: ResolvedSkillNameMatchConfig;
 };
 
 export type ResolvedWorkingSetConfig = {

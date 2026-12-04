@@ -10,6 +10,10 @@ import { recordSkillUsageToStateDb } from "./state-usage.js";
 import { relatedSkillsBySkillName } from "./related.js";
 import { skillSourcePriority } from "./types.js";
 import type { SkillQmdIndex } from "../qmd/skill-index.js";
+import { DEFAULT_SKILL_SEARCH } from "../config.js";
+import type { ResolvedSkillSearchConfig } from "../types.js";
+import { matchAvailableSkillNamesWithTokens } from "./name-index.js";
+import { fuseNameAndQmdRrf, searchSkillIndex } from "./search.js";
 import { readSkillUsageStats, skillUsageStatsForName } from "./usage-stats.js";
 
 const DEFAULT_SKILL_LIST_LIMIT = 150;
@@ -26,6 +30,7 @@ export interface RegisterSkillToolsOptions {
   bundledSkillsDir?: string;
   nativeBundledSkillsDir?: Promise<string | undefined>;
   getSharedRoots?: () => readonly string[];
+  getSearchConfig?: () => ResolvedSkillSearchConfig;
   homeDir?: string;
 }
 
@@ -198,7 +203,7 @@ export function registerSkillTools(
           name: "skill_search",
           label: "Search Skills",
           description:
-            "Search OpenClaw skills visible to the current agent with QMD hybrid retrieval over skill metadata, SKILL.md bodies, and references. Use focused search when injected candidates do not match the current task. Results are discovery candidates; use skill_view before following a skill workflow.",
+            "Search OpenClaw skills visible to the current agent with typo-aware name matching and QMD hybrid retrieval over skill metadata, SKILL.md bodies, and references. Use focused search when injected candidates do not match the current task. Results are discovery candidates; use skill_view before following a skill workflow.",
           parameters: Type.Object({
             query: Type.String({
               description: "Natural-language search phrase.",
@@ -256,41 +261,8 @@ export function registerSkillTools(
               const showEvidence = booleanParam(params, "show_evidence", true);
               const showRelated = booleanParam(params, "show_related", true);
 
-              const index = options.qmdSkillIndex;
-              if (!index) {
-                return jsonToolResult({
-                  success: false,
-                  error: "skill search index is not ready",
-                });
-              }
-
-              if (index.getStatus(agentId) === "idle") {
-                options.scheduleSkillSearchIndex?.(agentId);
-              }
-
-              const hits = await index.search({
-                agentId,
-                query,
-                limit,
-                includeEvidence: showEvidence,
-              });
-              if (!hits) {
-                return jsonToolResult({
-                  success: false,
-                  error: "skill search index is not ready",
-                });
-              }
-              if (hits.length === 0) {
-                return jsonToolResult({
-                  success: true,
-                  query,
-                  total: 0,
-                  count: 0,
-                  limit,
-                  skills: [],
-                });
-              }
-
+              const config =
+                options.getSearchConfig?.() ?? DEFAULT_SKILL_SEARCH;
               const inventory = await listAvailableSkills({
                 api,
                 agentId,
@@ -300,77 +272,108 @@ export function registerSkillTools(
                 homeDir: options.homeDir,
                 usageStats: {},
               });
-              const inventoryByName = new Map(
-                inventory.map((skill) => [skill.name.toLowerCase(), skill]),
-              );
-              const matchedHits = hits.flatMap((hit) => {
-                const skill = inventoryByName.get(hit.name.toLowerCase());
-                return skill ? [{ hit, skill }] : [];
+              const { candidates: nameCandidates, matchedTokens } =
+                matchAvailableSkillNamesWithTokens({
+                  skills: inventory,
+                  input: query,
+                  options: config.nameMatch,
+                });
+
+              const index = options.qmdSkillIndex;
+              if (index?.getStatus(agentId) === "idle") {
+                options.scheduleSkillSearchIndex?.(agentId);
+              }
+              const hits =
+                index &&
+                (await searchSkillIndex(
+                  index,
+                  {
+                    agentId,
+                    query,
+                    limit,
+                    includeEvidence: showEvidence,
+                  },
+                  { candidateTokens: matchedTokens },
+                ));
+              if (hits === undefined && nameCandidates.length === 0) {
+                return jsonToolResult({
+                  success: false,
+                  error: "skill search index is not ready",
+                });
+              }
+              const matchedHits = fuseNameAndQmdRrf({
+                visibleSkills: inventory,
+                nameCandidates,
+                qmdHits: hits ?? [],
+                nameMatchWeight: config.collectionWeights.nameMatch,
               });
-              const relatedSkills =
-                showRelated && matchedHits.length > 0
-                  ? await relatedSkillsBySkillName(
-                      inventory,
-                      api,
-                      matchedHits.map(({ skill }) => skill.name),
-                    )
-                  : undefined;
               const usageStats =
                 showStats && matchedHits.length > 0
                   ? await readSkillUsageStats({ api, agentId })
                   : undefined;
 
-              const skills = matchedHits
-                .map(({ hit, skill }) => {
-                  const allRelated = relatedSkills
-                    ? (relatedSkills.get(skill.name.toLowerCase()) ?? [])
-                    : undefined;
-                  return {
-                    name: skill.name,
-                    description: skill.description,
-                    source: skill.source,
-                    score: hit.score,
-                    ...(usageStats
-                      ? {
-                          usage_stats: skillUsageStatsForName(
-                            usageStats,
-                            skill.name,
-                          ),
-                        }
-                      : {}),
-                    ...(showEvidence && hit.evidence
-                      ? { evidence: hit.evidence }
-                      : {}),
-                    ...(allRelated
-                      ? {
-                          related_skills: allRelated.slice(
-                            0,
-                            MAX_SKILL_SEARCH_RELATED,
-                          ),
-                          related_skills_total: allRelated.length,
-                        }
-                      : {}),
-                  };
-                })
+              const rankedHits = matchedHits
                 .sort((left, right) => {
                   if (right.score !== left.score)
                     return right.score - left.score;
                   const sourceComparison =
-                    skillSourcePriority(left.source) -
-                    skillSourcePriority(right.source);
+                    skillSourcePriority(left.skill.source) -
+                    skillSourcePriority(right.skill.source);
                   if (sourceComparison !== 0) return sourceComparison;
                   if (usageStats) {
                     const usageComparison =
-                      skillUsageStatsForName(usageStats, right.name)
+                      skillUsageStatsForName(usageStats, right.skill.name)
                         .usage_turns -
-                      skillUsageStatsForName(usageStats, left.name).usage_turns;
+                      skillUsageStatsForName(usageStats, left.skill.name)
+                        .usage_turns;
                     if (usageComparison !== 0) return usageComparison;
                   }
-                  return left.name.localeCompare(right.name);
-                });
+                  return left.skill.name.localeCompare(right.skill.name);
+                })
+                .slice(0, limit);
+              const relatedSkills =
+                showRelated && rankedHits.length > 0
+                  ? await relatedSkillsBySkillName(
+                      inventory,
+                      api,
+                      rankedHits.map(({ skill }) => skill.name),
+                    )
+                  : undefined;
+              const skills = rankedHits.map(({ skill, score, evidence }) => {
+                const allRelated = relatedSkills
+                  ? (relatedSkills.get(skill.name.toLowerCase()) ?? [])
+                  : undefined;
+                return {
+                  name: skill.name,
+                  description: skill.description,
+                  source: skill.source,
+                  score,
+                  ...(usageStats
+                    ? {
+                        usage_stats: skillUsageStatsForName(
+                          usageStats,
+                          skill.name,
+                        ),
+                      }
+                    : {}),
+                  ...(showEvidence && evidence ? { evidence } : {}),
+                  ...(allRelated
+                    ? {
+                        related_skills: allRelated.slice(
+                          0,
+                          MAX_SKILL_SEARCH_RELATED,
+                        ),
+                        related_skills_total: allRelated.length,
+                      }
+                    : {}),
+                };
+              });
 
               return jsonToolResult({
                 success: true,
+                ...(hits === undefined
+                  ? { degraded: "index-unavailable" }
+                  : {}),
                 query,
                 total: skills.length,
                 count: skills.length,

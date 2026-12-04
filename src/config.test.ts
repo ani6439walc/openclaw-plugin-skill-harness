@@ -226,6 +226,7 @@ describe("resolveConfig", () => {
         },
       });
       expect(resolveConfig({}).skills.search.collectionWeights).toEqual({
+        nameMatch: 4,
         meta: 3,
         body: 2,
         references: 1,
@@ -260,6 +261,7 @@ describe("resolveConfig", () => {
       );
 
       expect(result.skills.search.collectionWeights).toEqual({
+        nameMatch: 4,
         meta: 3,
         body: 2,
         references: 1,
@@ -797,7 +799,12 @@ describe("resolveConfig", () => {
         };
       };
       expect(resolveConfig({}).skills.search).toEqual({
-        collectionWeights: { meta: 3, body: 2, references: 1 },
+        collectionWeights: { nameMatch: 4, meta: 3, body: 2, references: 1 },
+        nameMatch: {
+          maxEditDistance: 2,
+          minJaccardScore: 0.5,
+          genericTokens: [],
+        },
       });
       expect(resolveConfig({}).qmd.indexRefreshIntervalSeconds).toBe(300);
       expect(resolveConfig({}).qmd.embedding.dimension).toBe(1536);
@@ -820,7 +827,12 @@ describe("resolveConfig", () => {
         resolveConfig({
           skills: {
             search: {
-              collectionWeights: { meta: 2, body: 1.5, references: 0.5 },
+              collectionWeights: {
+                nameMatch: 2.5,
+                meta: 2,
+                body: 1.5,
+                references: 0.5,
+              },
             },
           },
           qmd: {
@@ -833,9 +845,12 @@ describe("resolveConfig", () => {
               model: "x",
             },
           },
-        }).skills.search,
+        }).skills.search.collectionWeights,
       ).toEqual({
-        collectionWeights: { meta: 2, body: 1.5, references: 0.5 },
+        nameMatch: 2.5,
+        meta: 2,
+        body: 1.5,
+        references: 0.5,
       });
     });
 
@@ -1274,87 +1289,109 @@ describe("resolveConfig", () => {
     });
   });
 
-  describe("skillCandidates", () => {
-    it("resolves the complete default policy for legacy routing config", () => {
+  describe("shared search and routing skills", () => {
+    it("resolves the finalized routing defaults", () => {
       expect(resolveConfig({}).routing.skills).toEqual({
-        related: { relevanceThreshold: 0.8 },
-        search: { minCandidateScore: 0.6, timeoutMs: 15_000 },
-        nameMatch: {
-          maxEditDistance: 2,
-          minJaccardScore: 0.5,
-          genericTokens: [],
+        search: { limit: 8, minCandidateScore: 0.6, timeoutMs: 15_000 },
+        rerank: {
+          relevanceThreshold: 0.6,
+          relatedRelevanceThreshold: DEFAULT_RELATION_RELEVANCE_THRESHOLD,
         },
-        relevanceThreshold: 0.6,
-        maxInjectedSkills: 8,
       });
     });
 
-    it("rejects the removed relation switch and unknown relation settings", () => {
-      for (const related of [
-        { enabled: true },
-        { enabled: false },
-        { force: true },
-      ]) {
-        expect(() =>
-          resolveConfig({ routing: { skills: { related } } }),
-        ).toThrow();
-      }
+    it("resolves the owner-approved search and routing overrides", () => {
+      const config = resolveConfig({
+        skills: {
+          search: {
+            collectionWeights: { nameMatch: 5 },
+            nameMatch: {
+              maxEditDistance: 1,
+              minJaccardScore: 0.4,
+              genericTokens: ["Ani", "ani", "  Review  "],
+            },
+          },
+        },
+        routing: {
+          skills: {
+            search: { limit: 3, minCandidateScore: 0.3 },
+            rerank: { relevanceThreshold: 0.4, relatedRelevanceThreshold: 0.7 },
+          },
+          timeoutMs: 8_000,
+        },
+      });
+      expect(config.skills.search).toEqual({
+        collectionWeights: { nameMatch: 5, meta: 3, body: 2, references: 1 },
+        nameMatch: {
+          maxEditDistance: 1,
+          minJaccardScore: 0.4,
+          genericTokens: ["ani", "review"],
+        },
+      });
+      expect(config.routing.skills).toEqual({
+        search: { limit: 3, minCandidateScore: 0.3, timeoutMs: 15_000 },
+        rerank: { relevanceThreshold: 0.4, relatedRelevanceThreshold: 0.7 },
+      });
+      expect(config.routing.timeoutMs).toBe(8_000);
     });
 
-    it("defaults relation settings without an enable switch", () => {
-      expect(DEFAULT_RELATION_RELEVANCE_THRESHOLD).toBe(0.8);
+    it.each([0, 20])("accepts routing search limit %s", (limit) => {
       expect(
-        resolveConfig({ routing: { skills: { related: {} } } }).routing.skills
-          .related,
-      ).toEqual({ relevanceThreshold: DEFAULT_RELATION_RELEVANCE_THRESHOLD });
+        resolveConfig({ routing: { skills: { search: { limit } } } }).routing
+          .skills.search.limit,
+      ).toBe(limit);
     });
 
-    it.each([0, 0.4, 1])(
-      "accepts relation relevance threshold %s",
-      (threshold) => {
-        expect(
-          resolveConfig({
-            routing: { skills: { related: { relevanceThreshold: threshold } } },
-          }).routing.skills.related,
-        ).toEqual({ relevanceThreshold: threshold });
-      },
-    );
+    it.each([0, 0.4, 1])("accepts rerank thresholds of %s", (threshold) => {
+      const rerank = {
+        relevanceThreshold: threshold,
+        relatedRelevanceThreshold: threshold,
+      };
+      expect(
+        resolveConfig({ routing: { skills: { rerank } } }).routing.skills
+          .rerank,
+      ).toEqual(rerank);
+    });
 
-    it.each([NaN, Infinity, -Infinity, "0.8", -0.01, 1.01])(
-      "rejects invalid relation relevance threshold %s",
-      (threshold) => {
-        expect(() =>
-          resolveConfig({
-            routing: { skills: { related: { relevanceThreshold: threshold } } },
-          }),
-        ).toThrow();
-      },
-    );
+    it.each([
+      { nameMatch: {} },
+      { maxInjectedSkills: 8 },
+      { relevanceThreshold: 0.6 },
+      { related: { relevanceThreshold: 0.8 } },
+      { search: { limit: -1 } },
+      { search: { limit: 1.5 } },
+      { search: { limit: 21 } },
+      { search: { timeoutMs: 99 } },
+      { search: { timeoutMs: 60_001 } },
+      { search: { minCandidateScore: 1.1 } },
+      { search: { maxCandidates: 100 } },
+      { rerank: { enabled: true } },
+      { rerank: { relevanceThreshold: 1.5 } },
+      { rerank: { relatedRelevanceThreshold: -0.01 } },
+      { rerank: { relatedRelevanceThreshold: NaN } },
+      { rerank: { relatedRelevanceThreshold: Infinity } },
+      { rerank: { relatedRelevanceThreshold: "0.8" } },
+    ])("rejects invalid routing.skills settings %j", (skills) => {
+      expect(() => resolveConfig({ routing: { skills } })).toThrow();
+    });
 
-    it("declares bounded optional relation relevance in the strict public manifest", () => {
-      const manifest = JSON.parse(
-        readFileSync(
-          new URL("../openclaw.plugin.json", import.meta.url),
-          "utf8",
-        ),
-      );
-      const related =
-        manifest.configSchema.properties.routing.properties.skills.properties
-          .related;
-      expect(related.additionalProperties).toBe(false);
-      expect(related.properties).not.toHaveProperty("enabled");
-      expect(related.required ?? []).not.toContain("relevanceThreshold");
-      expect(related.properties.relevanceThreshold).toMatchObject({
-        type: "number",
-        minimum: 0,
-        maximum: 1,
-        default: DEFAULT_RELATION_RELEVANCE_THRESHOLD,
-      });
+    it.each([
+      { collectionWeights: { nameMatch: 0 } },
+      { collectionWeights: { nameMatch: -1 } },
+      { collectionWeights: { extra: 1 } },
+      { nameMatch: { maxEditDistance: -1 } },
+      { nameMatch: { maxEditDistance: 3 } },
+      { nameMatch: { minJaccardScore: -0.01 } },
+      { nameMatch: { minJaccardScore: 1.01 } },
+      { nameMatch: { genericTokens: [42] } },
+      { nameMatch: { extra: true } },
+      { nameMatchWeight: 4 },
+    ])("rejects invalid skills.search settings %j", (search) => {
+      expect(() => resolveConfig({ skills: { search } })).toThrow();
     });
 
     it("inherits qmd timeout for candidate retrieval unless overridden", () => {
       const inherited = resolveConfig({ qmd: { timeoutMs: 12_000 } });
-      expect(inherited.qmd.timeoutMs).toBe(12_000);
       expect(inherited.routing.skills.search.timeoutMs).toBe(12_000);
 
       const overridden = resolveConfig({
@@ -1362,58 +1399,6 @@ describe("resolveConfig", () => {
         routing: { skills: { search: { timeoutMs: 250 } } },
       });
       expect(overridden.routing.skills.search.timeoutMs).toBe(250);
-    });
-
-    it("accepts valid partial candidate routing configuration", () => {
-      const policy = resolveConfig({
-        routing: {
-          skills: {
-            search: { minCandidateScore: 0.7, timeoutMs: 250 },
-            nameMatch: {
-              maxEditDistance: 1,
-              minJaccardScore: 0.75,
-              genericTokens: ["Code", "code", "  Review  "],
-            },
-            maxInjectedSkills: 3,
-          },
-        },
-      }).routing.skills;
-
-      expect(policy).toEqual({
-        related: { relevanceThreshold: 0.8 },
-        search: { minCandidateScore: 0.7, timeoutMs: 250 },
-        nameMatch: {
-          maxEditDistance: 1,
-          minJaccardScore: 0.75,
-          genericTokens: ["code", "review"],
-        },
-        relevanceThreshold: 0.6,
-        maxInjectedSkills: 3,
-      });
-    });
-
-    it("accepts the manifest skill injection maximum and rejects values above it", () => {
-      expect(
-        resolveConfig({
-          routing: { skills: { maxInjectedSkills: 20 } },
-        }).routing.skills.maxInjectedSkills,
-      ).toBe(20);
-      expect(() =>
-        resolveConfig({
-          routing: { skills: { maxInjectedSkills: 21 } },
-        }),
-      ).toThrow();
-    });
-
-    it("rejects invalid candidate policy boundaries and cross-field values", () => {
-      for (const skillCandidates of [
-        { search: { timeoutMs: 99 } },
-        { nameMatch: { maxEditDistance: 3 } },
-        { maxInjectedSkills: 21 },
-        { relevanceThreshold: 1.5 },
-      ]) {
-        expect(() => resolveConfig({ routing: { skillCandidates } })).toThrow();
-      }
     });
   });
 

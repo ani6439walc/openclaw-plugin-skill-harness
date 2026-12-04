@@ -1,165 +1,85 @@
 import { canonicalIdentity } from "../normalize.js";
-import type { AvailableSkill } from "./types.js";
-import type { SkillQmdEvidence } from "../qmd/skill-index.js";
+import type { SkillQmdSearchHit } from "../qmd/skill-index.js";
 import type { SkillCollectionKind } from "../session/tracker.js";
+import type { FusedSkillHit } from "./search.js";
+import type { AvailableSkill } from "./types.js";
 
-export type SkillDiscoverySource =
-  "name-match" | "direct-retrieval" | "intent-matched";
-
-export type SkillDiscoveryCandidate = {
-  skillName: string;
-  score: number;
-  source: SkillDiscoverySource;
-  collections?: SkillCollectionKind[];
-  topCollection?: SkillCollectionKind;
-  evidence?: SkillQmdEvidence[];
-};
-
-export type CandidatePoolOptions = {
-  maxInjectedSkills: number;
-};
-
-export type CandidatePoolResult = {
-  pool: readonly SkillDiscoveryCandidate[];
-  selectedSkills: readonly AvailableSkill[];
-};
-
-export function selectSkillCandidates(params: {
-  visibleSkills: readonly AvailableSkill[];
-  candidates: readonly SkillDiscoveryCandidate[];
-  options: CandidatePoolOptions;
-}): CandidatePoolResult {
-  const visible = new Map(
-    params.visibleSkills.map(
-      (skill) => [canonicalIdentity(skill.name), skill] as const,
-    ),
-  );
-  const deduped = new Map<string, SkillDiscoveryCandidate>();
-  for (const candidate of params.candidates) {
-    const identity = canonicalIdentity(candidate.skillName);
-    if (
-      !identity ||
-      !visible.has(identity) ||
-      !Number.isFinite(candidate.score)
-    )
-      continue;
-    const existing = deduped.get(identity);
-    if (!existing || candidate.score > existing.score) {
-      deduped.set(identity, {
-        ...candidate,
-        skillName: visible.get(identity)!.name,
-      });
-    }
-  }
-  const pool = [...deduped.entries()]
-    .sort(
-      ([leftIdentity, left], [rightIdentity, right]) =>
-        right.score - left.score ||
-        leftIdentity.localeCompare(rightIdentity, "en"),
-    )
-    .map(([, candidate]) => candidate);
-  const selectedSkills = pool
-    .slice(0, params.options.maxInjectedSkills)
-    .flatMap((candidate) => {
-      const skill = visible.get(canonicalIdentity(candidate.skillName));
-      return skill ? [skill] : [];
-    });
-  return { pool, selectedSkills };
+function normalizeSkillCollection(
+  collection: string,
+): SkillCollectionKind | undefined {
+  const name = collection.trim().toLowerCase();
+  if (name === "skill-meta" || name === "meta") return "meta";
+  if (name === "skill-body" || name === "body") return "body";
+  if (name === "skill-references" || name === "references") return "references";
+  return undefined;
 }
 
-export function buildCandidateSkillsUnionPool(params: {
-  visibleSkills: readonly AvailableSkill[];
-  nameCandidates: readonly SkillDiscoveryCandidate[];
-  retrievalCandidates: readonly SkillDiscoveryCandidate[];
-  intentMatchedSkillNames?: readonly string[];
-  maxInjectedSkills?: number;
-}): {
-  pool: readonly SkillDiscoveryCandidate[];
-  candidateSkills: readonly AvailableSkill[];
+export function qmdCollections({
+  evidence,
+}: Pick<SkillQmdSearchHit, "evidence">): {
+  collections?: SkillCollectionKind[];
+  topCollection?: SkillCollectionKind;
 } {
-  const intentCandidates: SkillDiscoveryCandidate[] = (
-    params.intentMatchedSkillNames ?? []
-  ).map((name) => ({
-    skillName: name,
-    score: 0.95,
-    source: "intent-matched" as const,
-  }));
-  const allCandidates = [
-    ...params.nameCandidates,
-    ...intentCandidates,
-    ...params.retrievalCandidates,
-  ];
-  const result = selectSkillCandidates({
-    visibleSkills: params.visibleSkills,
-    candidates: allCandidates,
-    options: { maxInjectedSkills: params.maxInjectedSkills ?? 8 },
-  });
-  const visibleMap = new Map(
-    params.visibleSkills.map(
-      (skill) => [canonicalIdentity(skill.name), skill] as const,
+  const collections = [
+    ...new Set(
+      (evidence ?? []).flatMap(({ collection }) => {
+        const kind = normalizeSkillCollection(collection);
+        return kind ? [kind] : [];
+      }),
     ),
-  );
-  const candidateSkills = result.pool.flatMap((c) => {
-    const skill = visibleMap.get(canonicalIdentity(c.skillName));
-    return skill ? [skill] : [];
-  });
-
+  ];
   return {
-    pool: result.pool,
-    candidateSkills,
+    collections: collections.length > 0 ? collections : undefined,
+    topCollection: evidence?.[0]
+      ? normalizeSkillCollection(evidence[0].collection)
+      : collections[0],
+  };
+}
+
+export function skillDiscoveryAttribution(hit: FusedSkillHit): {
+  name: string;
+  source: "name-match" | "direct-retrieval";
+  collections?: SkillCollectionKind[];
+  topCollection?: SkillCollectionKind;
+} {
+  // Keep historical statistics comparable when both channels find a skill.
+  const fromName =
+    hit.nameScore !== undefined &&
+    hit.nameScore >= (hit.semanticScore ?? -Infinity);
+  return {
+    name: hit.skill.name,
+    source: fromName ? "name-match" : "direct-retrieval",
+    ...(fromName
+      ? { collections: ["meta"], topCollection: "meta" }
+      : qmdCollections(hit)),
   };
 }
 
 /** Graph expansion supplies candidates, never scores or automatic selections. */
 export function buildSkillCandidateSuperset(params: {
-  originals: readonly AvailableSkill[];
-  nameCandidates: readonly SkillDiscoveryCandidate[];
-  retrievalCandidates: readonly SkillDiscoveryCandidate[];
+  originals: readonly FusedSkillHit[];
   expanded: readonly AvailableSkill[];
   expandedNames: readonly string[];
   visibleSkills: readonly AvailableSkill[];
-  enabled: boolean;
 }): {
   candidateSkills: AvailableSkill[];
   candidateSources: Record<string, string[]>;
 } {
   const candidateSkills: AvailableSkill[] = [];
   const candidateSources: Record<string, string[]> = Object.create(null);
-  if (!params.enabled) return { candidateSkills, candidateSources };
+  for (const { skill, sources } of params.originals) {
+    candidateSkills.push(skill);
+    candidateSources[skill.name] = [...sources];
+  }
   const visible = new Map(
     params.visibleSkills.map((skill) => [canonicalIdentity(skill.name), skill]),
   );
-  const add = (name: string, source: string) => {
-    const skill = visible.get(canonicalIdentity(name));
-    if (!skill) return;
-    if (!candidateSources[skill.name]) {
-      candidateSources[skill.name] = [];
-      candidateSkills.push(skill);
-    }
-    if (!candidateSources[skill.name].includes(source))
-      candidateSources[skill.name].push(source);
-  };
-  for (const skill of params.originals) {
-    if (
-      params.nameCandidates.some(
-        (candidate) =>
-          canonicalIdentity(candidate.skillName) ===
-          canonicalIdentity(skill.name),
-      )
-    )
-      add(skill.name, "name-match");
-    if (
-      params.retrievalCandidates.some(
-        (candidate) =>
-          canonicalIdentity(candidate.skillName) ===
-          canonicalIdentity(skill.name),
-      )
-    )
-      add(skill.name, "direct-retrieval");
-  }
-  for (const skill of params.expanded) {
-    if (params.expandedNames.includes(skill.name))
-      add(skill.name, "related-declared");
+  for (const candidate of params.expanded) {
+    if (!params.expandedNames.includes(candidate.name)) continue;
+    const skill = visible.get(canonicalIdentity(candidate.name));
+    if (!skill || candidateSources[skill.name]) continue;
+    candidateSkills.push(skill);
+    candidateSources[skill.name] = ["related-declared"];
   }
   return { candidateSkills, candidateSources };
 }

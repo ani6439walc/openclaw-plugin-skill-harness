@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { resolveConfig } from "./src/config.js";
 import { describe, expect, it } from "vitest";
 import { createJsonSchemaValidatorProvider } from "openclaw/plugin-sdk/json-schema-validator";
 
@@ -205,10 +206,76 @@ describe("skill-harness manifest", () => {
     expect(routing.properties).not.toHaveProperty("intents");
   });
 
+  it("uses the same strict search and routing shapes and bounds as runtime config", () => {
+    const routing = manifest.configSchema.properties.routing.properties.skills;
+    const shared = manifest.configSchema.properties.skills.properties.search;
+    const provider = createJsonSchemaValidatorProvider({
+      dialect: "draft7",
+      formats: new Map(),
+    });
+    const routingValidator = provider.getValidator(routing);
+    const searchValidator = provider.getValidator(shared);
+    const defaults = resolveConfig({});
+    for (const [schema, values] of [
+      [routing.properties.search, defaults.routing.skills.search],
+      [routing.properties.rerank, defaults.routing.skills.rerank],
+      [
+        shared.properties.collectionWeights,
+        defaults.skills.search.collectionWeights,
+      ],
+      [shared.properties.nameMatch, defaults.skills.search.nameMatch],
+    ] as const) {
+      expect(schema.additionalProperties).toBe(false);
+      for (const [key, value] of Object.entries(values)) {
+        if (key === "timeoutMs")
+          expect(schema.properties[key].default).toBeUndefined();
+        else expect(schema.properties[key].default).toEqual(value);
+      }
+    }
+    expect(routingValidator.check(defaults.routing.skills)).toBe(true);
+    expect(searchValidator.check(defaults.skills.search)).toBe(true);
+    for (const config of [
+      { maxInjectedSkills: 8 },
+      { nameMatch: {} },
+      { relevanceThreshold: 0.6 },
+      { related: {} },
+      { search: { maxCandidates: 40 } },
+      { search: { limit: 21 } },
+      { search: { limit: 1.5 } },
+      { rerank: { relevanceThreshold: -0.1 } },
+      { rerank: { relatedRelevanceThreshold: 1.1 } },
+    ])
+      expect(routingValidator.check(config)).toBe(false);
+
+    expect(
+      searchValidator.check({
+        collectionWeights: { nameMatch: 1.5 },
+        nameMatch: {
+          maxEditDistance: 0,
+          minJaccardScore: 1,
+          genericTokens: ["ani"],
+        },
+      }),
+    ).toBe(true);
+    for (const config of [
+      { collectionWeights: { nameMatch: 0 } },
+      { collectionWeights: { nameMatch: -1 } },
+      { nameMatchWeight: 4 },
+      { nameMatch: { maxEditDistance: 3 } },
+      { nameMatch: { minJaccardScore: 1.1 } },
+    ])
+      expect(searchValidator.check(config)).toBe(false);
+  });
+
   it("declares collectionWeights supporting positive floating-point numbers", () => {
     const weights =
       manifest.configSchema.properties.skills.properties.search.properties
         .collectionWeights.properties;
+    expect(weights.nameMatch).toMatchObject({
+      type: "number",
+      exclusiveMinimum: 0,
+      default: 4,
+    });
     expect(weights.meta).toMatchObject({
       type: "number",
       exclusiveMinimum: 0,

@@ -340,7 +340,7 @@ describe("prompt routing Decision gate", () => {
 
   it.each([
     ["blank", "  ", {}, ctx],
-    ["zero limit", "修", { skills: { maxInjectedSkills: 0 } }, ctx],
+    ["zero limit", "修", { skills: { search: { limit: 0 } } }, ctx],
     ["ineligible agent", "修", { scope: { agents: ["other"] } }, ctx],
     [
       "ineligible chat",
@@ -3304,7 +3304,7 @@ describe("prompt routing deadlines", () => {
     f.setConfig(
       resolveConfig({
         routing: {
-          skills: { maxInjectedSkills: 0 },
+          skills: { search: { limit: 0 } },
         },
       }),
     );
@@ -3384,10 +3384,10 @@ describe("prompt routing deadlines", () => {
   it("uses enabled search budgets plus selection and overhead", () => {
     const config = resolveConfig({});
     expect(promptRoutingBudgetMs(config.routing)).toBe(21_500);
-    config.routing.skills.maxInjectedSkills = 0;
+    config.routing.skills.search.limit = 0;
     config.routing.skills.search.timeoutMs = 60_000;
     expect(promptRoutingBudgetMs(config.routing)).toBe(6_500);
-    config.routing.skills.maxInjectedSkills = 1;
+    config.routing.skills.search.limit = 1;
     config.routing.timeoutMs = 60_000;
     expect(promptRoutingBudgetMs(config.routing)).toBe(121_500);
     expect(MAX_PROMPT_HOOK_TIMEOUT_MS).toBe(151_500);
@@ -3400,7 +3400,7 @@ describe("prompt routing deadlines", () => {
       MAX_PROMPT_HOOK_TIMEOUT_MS,
     );
     expect(promptRoutingBudgetMs(config.routing, "pipeline")).toBe(121_500);
-    config.routing.skills.maxInjectedSkills = 0;
+    config.routing.skills.search.limit = 0;
     expect(promptRoutingBudgetMs(config.routing)).toBe(61_500);
     const defaultEnabled = resolveConfig({
       routing: { decision: { enabled: true } },

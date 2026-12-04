@@ -1,3 +1,4 @@
+import { DEFAULT_SKILL_SEARCH } from "../config.js";
 import { createServer, type Server } from "node:http";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
@@ -175,7 +176,8 @@ function configFor(baseUrl: string): ResolvedQmdConfig {
     },
     skills: {
       search: {
-        collectionWeights: { meta: 2, body: 1, references: 0.5 },
+        ...DEFAULT_SKILL_SEARCH,
+        collectionWeights: { nameMatch: 4, meta: 2, body: 1, references: 0.5 },
       },
     },
   };
