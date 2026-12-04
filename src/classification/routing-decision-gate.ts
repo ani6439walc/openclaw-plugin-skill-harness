@@ -54,7 +54,7 @@ function buildGateBatch(
         criteria: {
           true: "The message asks the assistant to execute a concrete task where a specialized skill, workflow, style guide, tool, or playbook could help (including coding, debugging, ops/infra, writing/editing/copywriting, design, research, comparison, document conversion, or external tool actions).",
           false:
-            "Casual chitchat, greetings, acknowledgements, emotional conversation, simple opinion chat, or pure personal memory recall with no task workflow.",
+            "Casual chitchat, greetings, acknowledgements, declines/cancellations, emotional conversation, simple opinion chat, or pure personal memory recall (asking what the user previously said/liked/saved) with no task workflow.",
         },
       },
     },
@@ -121,7 +121,7 @@ export async function evaluateRoutingDecisionGate(params: {
       signal,
       timeoutMs,
       purpose: "skill-harness.routing-decision-gate",
-      rubricVersion: "1",
+      rubricVersion: "2",
       assertCurrent,
       legacy: endpoint?.model
         ? () =>
