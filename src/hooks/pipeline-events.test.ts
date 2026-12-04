@@ -66,3 +66,63 @@ it("omits empty reasons before emitting", () => {
     );
   }
 });
+
+it("preserves valid probability and threshold precision for Decision outcomes", () => {
+  mockEmitAgentEvent.mockClear();
+  emitPipelineEvent({ runId: "run" }, "session", "pipeline", "skipped", {
+    decision: "skip",
+    reason: "below_threshold",
+    decisionReason: "below_threshold",
+    probability: 0.499,
+    threshold: 0.4999,
+    durationMs: 42,
+  });
+
+  expect(mockEmitAgentEvent).toHaveBeenCalledExactlyOnceWith({
+    runId: "run",
+    sessionKey: "session",
+    stream: "plugin:skill-harness",
+    data: {
+      kind: "skill-harness.pipeline",
+      phase: "pipeline",
+      state: "skipped",
+      sessionKey: "session",
+      decision: "skip",
+      reason: "below_threshold",
+      decisionReason: "below_threshold",
+      probability: 0.499,
+      threshold: 0.4999,
+      durationMs: 42,
+    },
+  });
+});
+
+it.each([NaN, Infinity, -0.01, 1.01])(
+  "omits invalid Decision probabilities and thresholds (%s)",
+  (invalid) => {
+    mockEmitAgentEvent.mockClear();
+    emitPipelineEvent({ runId: "run" }, "session", "decision", "completed", {
+      probability: invalid,
+      threshold: invalid,
+    });
+
+    expect(mockEmitAgentEvent.mock.calls[0][0].data).toEqual({
+      kind: "skill-harness.pipeline",
+      phase: "decision",
+      state: "completed",
+      sessionKey: "session",
+    });
+  },
+);
+
+it("preserves the inclusive endpoints of the Decision probability range", () => {
+  mockEmitAgentEvent.mockClear();
+  emitPipelineEvent({ runId: "run" }, "session", "decision", "completed", {
+    probability: 1,
+    threshold: 0,
+  });
+  expect(mockEmitAgentEvent.mock.calls[0][0].data).toMatchObject({
+    probability: 1,
+    threshold: 0,
+  });
+});

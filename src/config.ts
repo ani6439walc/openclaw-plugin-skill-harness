@@ -16,7 +16,7 @@ import type {
   ResolvedQmdConfig,
   ResolvedReviewConfig,
   ResolvedRoutingConfig,
-  ResolvedRoutingDecisionGateConfig,
+  ResolvedRoutingDecisionConfig,
   ResolvedRoutingScopeConfig,
   ResolvedRoutingSkillsConfig,
   ResolvedScopeConfig,
@@ -77,7 +77,7 @@ const DEFAULT_ROUTING_SKILLS: ResolvedRoutingSkillsConfig = {
 
 const DEFAULT_SKILL_CANDIDATES = DEFAULT_ROUTING_SKILLS;
 
-const DEFAULT_DECISION_GATE: ResolvedRoutingDecisionGateConfig = {
+const DEFAULT_DECISION: ResolvedRoutingDecisionConfig = {
   enabled: false,
   threshold: 0.5,
   timeoutMs: 1_500,
@@ -87,7 +87,7 @@ const DEFAULT_DECISION_GATE: ResolvedRoutingDecisionGateConfig = {
 
 const DEFAULT_ROUTING: ResolvedRoutingConfig = {
   minTriggerChars: 5,
-  decisionGate: DEFAULT_DECISION_GATE,
+  decision: DEFAULT_DECISION,
   scope: DEFAULT_ROUTING_SCOPE,
   skills: DEFAULT_ROUTING_SKILLS,
   timeoutMs: DEFAULT_TIMEOUT_MS,
@@ -281,31 +281,31 @@ const RoutingSkillsSchema = z
   .optional()
   .default(DEFAULT_ROUTING_SKILLS);
 
-const RoutingDecisionGateSchema = z
+const RoutingDecisionSchema = z
   .object({
-    enabled: z.boolean().catch(DEFAULT_DECISION_GATE.enabled),
-    threshold: z.number().min(0).max(1).catch(DEFAULT_DECISION_GATE.threshold),
+    enabled: z.boolean().catch(DEFAULT_DECISION.enabled),
+    threshold: z.number().min(0).max(1).catch(DEFAULT_DECISION.threshold),
     timeoutMs: z
       .number()
       .int()
       .min(100)
       .max(30_000)
-      .catch(DEFAULT_DECISION_GATE.timeoutMs),
-    minChars: z.number().int().min(1).catch(DEFAULT_DECISION_GATE.minChars),
+      .catch(DEFAULT_DECISION.timeoutMs),
+    minChars: z.number().int().min(1).catch(DEFAULT_DECISION.minChars),
     contextTurns: z
       .number()
       .int()
       .min(0)
       .max(5)
-      .catch(DEFAULT_DECISION_GATE.contextTurns),
+      .catch(DEFAULT_DECISION.contextTurns),
   })
   .strict()
-  .default(DEFAULT_DECISION_GATE);
+  .default(DEFAULT_DECISION);
 
 const RoutingSchema = z
   .object({
     minTriggerChars: z.number().int().min(1).catch(5),
-    decisionGate: RoutingDecisionGateSchema,
+    decision: RoutingDecisionSchema,
     scope: ScopeSchema.optional().default(DEFAULT_ROUTING_SCOPE),
     skills: RoutingSkillsSchema,
     timeoutMs: boundedInt(DEFAULT_TIMEOUT_MS, 1_000, 60_000),

@@ -11,8 +11,8 @@ export function promptRoutingBudgetMs(
 ): number {
   const hasDynamicSkills = routing.skills.maxInjectedSkills > 0;
   return (
-    (stage === "all" && hasDynamicSkills && routing.decisionGate.enabled
-      ? routing.decisionGate.timeoutMs
+    (stage === "all" && hasDynamicSkills && routing.decision.enabled
+      ? routing.decision.timeoutMs
       : 0) +
     (hasDynamicSkills ? routing.skills.search.timeoutMs : 0) +
     routing.timeoutMs +

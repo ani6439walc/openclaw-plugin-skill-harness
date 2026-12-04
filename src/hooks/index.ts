@@ -1112,7 +1112,6 @@ export function createHookHandlers(deps: HookDeps) {
         {
           status: nameMatchStatus,
           result: nameCandidates.map((candidate) => candidate.skillName),
-          reason: matchedTokens,
           confidence: nameCandidates.length
             ? Math.max(...nameCandidates.map((candidate) => candidate.score))
             : undefined,
@@ -1709,12 +1708,27 @@ export function createHookHandlers(deps: HookDeps) {
       promptExecutions.observe(routing.association);
 
       const routingConfig = refreshedConfig.routing;
-      const { decisionGate, minTriggerChars } = routingConfig;
+      const { decision, minTriggerChars } = routingConfig;
+      if (routingConfig.skills.maxInjectedSkills === 0) {
+        return toPromptBuildResult(undefined, workingSetSkillsXml);
+      }
       if (
-        routingConfig.skills.maxInjectedSkills === 0 ||
-        requestLength <
-          (decisionGate.enabled ? decisionGate.minChars : minTriggerChars)
+        requestLength < (decision.enabled ? decision.minChars : minTriggerChars)
       ) {
+        const reason = decision.enabled
+          ? "below_min_chars"
+          : "below_min_trigger_chars";
+        emitPipelineEvent(
+          ctx,
+          routing.resolvedSessionKey,
+          "pipeline",
+          "skipped",
+          {
+            reason,
+            decisionReason: reason,
+            durationMs: 0,
+          },
+        );
         return toPromptBuildResult(undefined, workingSetSkillsXml);
       }
 
@@ -1745,9 +1759,17 @@ export function createHookHandlers(deps: HookDeps) {
       const dynamicContext = await runDynamic(
         association,
         async (turnSignal) => {
-          if (decisionGate.enabled) {
+          if (decision.enabled) {
+            turnSignal.throwIfAborted();
+            assertTurnCurrent();
             const startedAt = Date.now();
-            const probability = await evaluateRoutingDecisionGate({
+            emitPipelineEvent(
+              ctx,
+              routing.resolvedSessionKey,
+              "decision",
+              "started",
+            );
+            const gateResult = await evaluateRoutingDecisionGate({
               api,
               config: refreshedConfig,
               agentId: routing.effectiveAgentId,
@@ -1761,13 +1783,71 @@ export function createHookHandlers(deps: HookDeps) {
             });
             turnSignal.throwIfAborted();
             assertTurnCurrent();
-            if (probability === undefined) {
-              if (requestLength < minTriggerChars) return undefined;
-            } else if (probability < decisionGate.threshold) {
-              logger.debug(
-                `routing Decision gate skipped probability=${probability} threshold=${decisionGate.threshold} durationMs=${Math.max(0, Date.now() - startedAt)}`,
+            const durationMs = Math.max(0, Date.now() - startedAt);
+            if (gateResult.status === "ok") {
+              const { probability } = gateResult;
+              const { threshold } = decision;
+              if (probability < threshold) {
+                logger.debug(
+                  `routing Decision gate skipped probability=${probability} threshold=${threshold} durationMs=${durationMs}`,
+                );
+                emitPipelineEvent(
+                  ctx,
+                  routing.resolvedSessionKey,
+                  "pipeline",
+                  "skipped",
+                  {
+                    decision: "skip",
+                    reason: "below_threshold",
+                    decisionReason: "below_threshold",
+                    probability,
+                    threshold,
+                    durationMs,
+                  },
+                );
+                return undefined;
+              }
+              emitPipelineEvent(
+                ctx,
+                routing.resolvedSessionKey,
+                "decision",
+                "completed",
+                {
+                  decision: "allow",
+                  probability,
+                  threshold,
+                  durationMs,
+                },
               );
-              return undefined;
+            } else {
+              const metadata = {
+                decision: "fallback" as const,
+                decisionReason: gateResult.reason,
+                durationMs,
+              };
+              if (requestLength < minTriggerChars) {
+                emitPipelineEvent(
+                  ctx,
+                  routing.resolvedSessionKey,
+                  "pipeline",
+                  "skipped",
+                  {
+                    ...metadata,
+                    reason: "below_min_trigger_chars",
+                  },
+                );
+                return undefined;
+              }
+              emitPipelineEvent(
+                ctx,
+                routing.resolvedSessionKey,
+                "decision",
+                "completed",
+                {
+                  ...metadata,
+                  reason: gateResult.reason,
+                },
+              );
             }
           }
           return runPromptBuildPipeline(

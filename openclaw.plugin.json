@@ -315,7 +315,7 @@
             "default": 5,
             "description": "Minimum trimmed current request length in UTF-16 code units when the Decision gate is disabled or unavailable. Static working-set guidance and manual tools remain available."
           },
-          "decisionGate": {
+          "decision": {
             "type": "object",
             "description": "Optional Decision evaluation before dynamic skill discovery.",
             "additionalProperties": false,

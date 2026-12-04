@@ -8,7 +8,10 @@ import {
   readBooleanAnswers,
   type BooleanDecisionBatch,
 } from "./selection-batch.js";
-import { evaluateSelection } from "./selection-runtime.js";
+import {
+  evaluateSelectionWithOutcome,
+  type DecisionFallbackReason,
+} from "./selection-runtime.js";
 import { evaluateTypeSafeBooleanBatch } from "./typesafe-boolean.js";
 
 const questionKey = "needs_skill_routing";
@@ -49,7 +52,11 @@ function buildGateBatch(
   };
 }
 
-/** An unavailable score falls back to the caller's length policy. Cancellation rejects. */
+type RoutingDecisionResult =
+  | { status: "ok"; probability: number }
+  | { status: "fallback"; reason: DecisionFallbackReason };
+
+/** A failed evaluation falls back to the caller's length policy. Cancellation rejects. */
 export async function evaluateRoutingDecisionGate(params: {
   api: OpenClawPluginApi;
   config: ResolvedSkillHarnessPluginConfig;
@@ -59,9 +66,9 @@ export async function evaluateRoutingDecisionGate(params: {
   signal: AbortSignal;
   assertCurrent: () => void;
   trackEvaluation?: (evaluation: Promise<unknown>) => void;
-}): Promise<number | undefined> {
+}): Promise<RoutingDecisionResult> {
   const { api, config } = params;
-  const { timeoutMs, contextTurns } = config.routing.decisionGate;
+  const { timeoutMs, contextTurns } = config.routing.decision;
   const parent = api.lifecycle?.signal
     ? AbortSignal.any([params.signal, api.lifecycle.signal])
     : params.signal;
@@ -98,7 +105,8 @@ export async function evaluateRoutingDecisionGate(params: {
       params.messages,
       contextTurns,
     );
-    const evaluation = evaluateSelection({
+    const endpoint = config.decisionModel;
+    const evaluation = evaluateSelectionWithOutcome({
       api,
       agentId: params.agentId,
       batch,
@@ -107,23 +115,31 @@ export async function evaluateRoutingDecisionGate(params: {
       purpose: "skill-harness.routing-decision-gate",
       rubricVersion: "1",
       assertCurrent,
-      legacy: () =>
-        evaluateTypeSafeBooleanBatch({
-          batch,
-          endpoint: config.decisionModel,
-          signal,
-          timeoutMs,
-        }),
+      legacy: endpoint?.model
+        ? () =>
+            evaluateTypeSafeBooleanBatch({ batch, endpoint, signal, timeoutMs })
+        : undefined,
     });
     params.trackEvaluation?.(evaluation);
-    const result = await Promise.race([evaluation, cancellation]);
+    const outcome = await Promise.race([evaluation, cancellation]);
     assertCurrent();
-    return readBooleanAnswers(batch, result)?.[questionKey];
+    if (outcome.status === "fallback") return outcome;
+    const probability = readBooleanAnswers(batch, outcome.result)?.[
+      questionKey
+    ];
+    return probability === undefined
+      ? { status: "fallback", reason: "invalid" }
+      : { status: "ok", probability };
   } catch (error) {
     parent.throwIfAborted();
     params.assertCurrent();
-    if (signal.reason === timeout) return undefined;
-    throw error;
+    if (error === timeout) return { status: "fallback", reason: "timeout" };
+    if (
+      signal.aborted ||
+      (error instanceof Error && error.name === "AbortError")
+    )
+      throw error;
+    return { status: "fallback", reason: "error" };
   } finally {
     clearTimeout(timer);
     signal.removeEventListener("abort", onAbort);

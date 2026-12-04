@@ -29,7 +29,7 @@ function response(probabilityTrue: unknown) {
 function fixture(agentModel: string | undefined = "host/model") {
   const evaluate = vi.fn().mockResolvedValue(response(0.75));
   const config = resolveConfig({
-    routing: { decisionGate: { enabled: true, timeoutMs: 100 } },
+    routing: { decision: { enabled: true, timeoutMs: 100 } },
     decisionModel: { model: "legacy-model" },
   });
   const controller = new AbortController();
@@ -75,7 +75,10 @@ afterEach(() => {
 describe("routing Decision gate", () => {
   it("sends the calibrated question and sanitized preceding context with the host options", async () => {
     const f = fixture();
-    expect(await evaluateRoutingDecisionGate(f.params)).toBe(0.75);
+    expect(await evaluateRoutingDecisionGate(f.params)).toEqual({
+      status: "ok",
+      probability: 0.75,
+    });
     expect(f.evaluate).toHaveBeenCalledExactlyOnceWith(
       {
         state: {
@@ -117,7 +120,7 @@ describe("routing Decision gate", () => {
     "omits history when disabled or empty (%s)",
     async (contextTurns) => {
       const f = fixture();
-      f.params.config.routing.decisionGate.contextTurns = contextTurns;
+      f.params.config.routing.decision.contextTurns = contextTurns;
       await evaluateRoutingDecisionGate({
         ...f.params,
         messages:
@@ -139,7 +142,10 @@ describe("routing Decision gate", () => {
     vi.mocked(TypeSafeClient).mockImplementation(function () {
       return { systemOne } as unknown as TypeSafeClient;
     });
-    expect(await evaluateRoutingDecisionGate(f.params)).toBe(0);
+    expect(await evaluateRoutingDecisionGate(f.params)).toEqual({
+      status: "ok",
+      probability: 0,
+    });
     expect(f.evaluate).not.toHaveBeenCalled();
     expect(TypeSafeClient).toHaveBeenCalledExactlyOnceWith(
       expect.objectContaining({
@@ -162,25 +168,67 @@ describe("routing Decision gate", () => {
     );
   });
 
-  it("returns no score on host unavailability without calling TypeSafe", async () => {
-    const f = fixture();
-    f.evaluate.mockResolvedValue({
-      status: "unavailable",
-      reason: "transport",
+  it.each([
+    ["transport", "unavailable"],
+    ["invalid-response", "unavailable"],
+    ["deadline", "timeout"],
+  ])(
+    "maps host unavailability %s to %s without calling TypeSafe",
+    async (reason, fallback) => {
+      const f = fixture();
+      f.evaluate.mockResolvedValue({ status: "unavailable", reason });
+      expect(await evaluateRoutingDecisionGate(f.params)).toEqual({
+        status: "fallback",
+        reason: fallback,
+      });
+      expect(f.evaluate).toHaveBeenCalledOnce();
+      expect(TypeSafeClient).not.toHaveBeenCalled();
+    },
+  );
+
+  it("reports unavailable on the legacy route without a model", async () => {
+    const f = fixture(" ");
+    delete f.params.config.decisionModel;
+    expect(await evaluateRoutingDecisionGate(f.params)).toEqual({
+      status: "fallback",
+      reason: "unavailable",
     });
-    expect(await evaluateRoutingDecisionGate(f.params)).toBeUndefined();
-    expect(f.evaluate).toHaveBeenCalledOnce();
+    expect(f.evaluate).not.toHaveBeenCalled();
     expect(TypeSafeClient).not.toHaveBeenCalled();
   });
 
-  it.each([NaN, Infinity, -0.1, 1.1, "0.75", undefined])(
-    "returns no score for invalid probability %j",
-    async (probability) => {
-      const f = fixture();
-      f.evaluate.mockResolvedValue(response(probability));
-      expect(await evaluateRoutingDecisionGate(f.params)).toBeUndefined();
-    },
-  );
+  it.each([
+    undefined,
+    {},
+    response(NaN),
+    response(Infinity),
+    response(-0.1),
+    response(1.1),
+    response("0.75"),
+    response(undefined),
+  ])("reports invalid for a malformed host outcome %j", async (outcome) => {
+    const f = fixture();
+    f.evaluate.mockResolvedValue(outcome);
+    expect(await evaluateRoutingDecisionGate(f.params)).toEqual({
+      status: "fallback",
+      reason: "invalid",
+    });
+    expect(TypeSafeClient).not.toHaveBeenCalled();
+  });
+
+  it("reports invalid for a malformed legacy response", async () => {
+    const f = fixture(" ");
+    const systemOne = vi.fn().mockResolvedValue({});
+    vi.mocked(TypeSafeClient).mockImplementation(function () {
+      return { systemOne } as unknown as TypeSafeClient;
+    });
+    expect(await evaluateRoutingDecisionGate(f.params)).toEqual({
+      status: "fallback",
+      reason: "invalid",
+    });
+    expect(systemOne).toHaveBeenCalledOnce();
+    expect(f.evaluate).not.toHaveBeenCalled();
+  });
 
   it("falls open at its own deadline, even if the host never settles", async () => {
     vi.useFakeTimers();
@@ -189,7 +237,7 @@ describe("routing Decision gate", () => {
     const pending = evaluateRoutingDecisionGate(f.params);
     const { signal, assertCurrent } = f.evaluate.mock.calls[0][1];
     await vi.advanceTimersByTimeAsync(100);
-    expect(await pending).toBeUndefined();
+    expect(await pending).toEqual({ status: "fallback", reason: "timeout" });
     expect(signal.aborted).toBe(true);
     expect(assertCurrent).toThrow();
     expect(TypeSafeClient).not.toHaveBeenCalled();
@@ -211,14 +259,17 @@ describe("routing Decision gate", () => {
     },
   );
 
-  it("propagates a host AbortError, and treats ordinary provider errors as unavailable", async () => {
+  it("propagates a host AbortError, and classifies ordinary provider errors", async () => {
     const f = fixture();
     const error = new DOMException("cancelled", "AbortError");
     f.evaluate
       .mockRejectedValueOnce(error)
       .mockRejectedValueOnce(new Error("provider error"));
     await expect(evaluateRoutingDecisionGate(f.params)).rejects.toBe(error);
-    expect(await evaluateRoutingDecisionGate(f.params)).toBeUndefined();
+    expect(await evaluateRoutingDecisionGate(f.params)).toEqual({
+      status: "fallback",
+      reason: "error",
+    });
     expect(TypeSafeClient).not.toHaveBeenCalled();
   });
 

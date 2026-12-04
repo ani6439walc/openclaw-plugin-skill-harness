@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as fs from "node:fs";
+import { emitAgentEvent } from "openclaw/plugin-sdk/agent-harness-runtime";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { OpenClawPluginApi } from "../api.js";
@@ -38,6 +39,10 @@ function parseLogReceipt(receipt: readonly unknown[] | undefined): unknown[] {
 vi.mock("openclaw/plugin-sdk/plugin-config-runtime", () => {
   throw new Error("plugin-config-runtime is no longer available");
 });
+
+vi.mock("openclaw/plugin-sdk/agent-harness-runtime", () => ({
+  emitAgentEvent: vi.fn(),
+}));
 
 const { createHookHandlersSpy, createSkillIndexSpy, registerSkillToolsSpy } =
   vi.hoisted(() => ({
@@ -98,6 +103,7 @@ describe("createPlugin", () => {
   beforeEach(() => {
     stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "plugin-state-"));
     vi.stubEnv("OPENCLAW_STATE_DIR", stateDir);
+    vi.mocked(emitAgentEvent).mockClear();
     createHookHandlersSpy.mockReset();
     registerSkillToolsSpy.mockReset();
     createSkillIndexSpy.mockReset();
@@ -722,6 +728,44 @@ describe("createPlugin", () => {
         priority: -1,
       },
     );
+  });
+
+  it("publishes the configured Decision length skip from the registered prompt hook", async () => {
+    const api = createApi({
+      pluginConfig: { routing: { decision: { enabled: true, minChars: 6 } } },
+    });
+    createPlugin(api).register(api);
+    const promptHook = api.on.mock.calls.find(
+      ([name]) => name === "before_prompt_build",
+    )?.[1];
+    expect(promptHook).toBeTypeOf("function");
+
+    await promptHook(
+      { prompt: "check", messages: [] },
+      {
+        agentId: "main",
+        runId: "short-request",
+        sessionId: "prompt-session",
+        sessionKey: "agent:main:main",
+        messageProvider: "webchat",
+        trigger: "user",
+      },
+    );
+
+    expect(emitAgentEvent).toHaveBeenCalledExactlyOnceWith({
+      runId: "short-request",
+      sessionKey: "agent:main:main",
+      stream: "plugin:skill-harness",
+      data: {
+        kind: "skill-harness.pipeline",
+        phase: "pipeline",
+        state: "skipped",
+        sessionKey: "agent:main:main",
+        reason: "below_min_chars",
+        decisionReason: "below_min_chars",
+        durationMs: 0,
+      },
+    });
   });
 
   it("initializes the runtime data root under the OpenClaw state directory", () => {
