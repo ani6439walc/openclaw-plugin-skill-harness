@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { emitAgentEvent } from "openclaw/plugin-sdk/agent-harness-runtime";
 import { resolveConfig } from "../config.js";
 import { createHookHandlers } from "./index.js";
 import { SKILL_HARNESS_SYSTEM_CONTEXT } from "./system-context.js";
@@ -17,7 +18,10 @@ vi.mock("openclaw/plugin-sdk/agent-harness-runtime", () => ({
   emitAgentEvent: vi.fn(),
 }));
 
-afterEach(() => vi.restoreAllMocks());
+afterEach(() => {
+  vi.mocked(emitAgentEvent).mockClear();
+  vi.restoreAllMocks();
+});
 
 function createHandlers(overrides: Partial<HookDeps> = {}) {
   return createHookHandlers({
@@ -95,6 +99,25 @@ describe("SDK current request contract", () => {
       );
       expect(h.skillSearch).toHaveBeenCalledTimes(expected ? 1 : 0);
       if (!expected) expect(h.selector).not.toHaveBeenCalled();
+      const skips = vi
+        .mocked(emitAgentEvent)
+        .mock.calls.map(([event]) => event.data)
+        .filter((data) => data.state === "skipped");
+      expect(skips).toEqual(
+        input.trim() && !expected
+          ? [
+              {
+                kind: "skill-harness.pipeline",
+                phase: "pipeline",
+                state: "skipped",
+                sessionKey: ctx.sessionKey,
+                reason: "below_min_trigger_chars",
+                decisionReason: "below_min_trigger_chars",
+                durationMs: 0,
+              },
+            ]
+          : [],
+      );
     },
   );
 

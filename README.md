@@ -229,25 +229,29 @@ Set `routing.skills.maxInjectedSkills: 0` to skip the Decision gate, automatic s
 
 #### Decision gate
 
-Enable `routing.decisionGate.enabled` to ask whether a reusable skill or playbook could help before searching. The gate can admit a short follow-up such as `繼續` when the recent conversation describes pending work. A score below `threshold` skips dynamic routing and preserves the static working set. A score equal to or above it starts ordinary candidate discovery and selection.
+Enable `routing.decision.enabled` to ask whether a reusable skill or playbook could help before searching. The gate can admit a short follow-up such as `繼續` when the recent conversation describes pending work. A score below `threshold` skips dynamic routing and preserves the static working set. A score equal to or above it starts ordinary candidate discovery and selection.
+
+When upgrading an existing configuration, move the former Decision gate block to `routing.decision`. The strict manifest rejects the former key.
 
 ```json5
 {
   routing: {
-    decisionGate: { enabled: true },
+    decision: { enabled: true },
   },
 }
 ```
 
-| Setting under `routing.decisionGate` | Default | Accepted values and behavior                                                                                                            |
-| ------------------------------------ | ------- | --------------------------------------------------------------------------------------------------------------------------------------- |
-| `enabled`                            | `false` | Boolean. When disabled or omitted, routing uses `minTriggerChars` directly.                                                             |
-| `threshold`                          | `0.5`   | Finite number from 0 to 1 inclusive. Minimum probability needed to start discovery.                                                     |
-| `timeoutMs`                          | `1500`  | Integer from 100 to 30,000 ms. This budget is separate from skill search and selection.                                                 |
-| `minChars`                           | `2`     | Positive integer. Requests shorter than this many trimmed UTF-16 code units skip the gate and dynamic routing.                          |
-| `contextTurns`                       | `2`     | Integer from 0 to 5. Number of preceding sanitized user or assistant messages included as evidence. Zero sends only the latest request. |
+| Setting under `routing.decision` | Default | Accepted values and behavior                                                                                                            |
+| -------------------------------- | ------- | --------------------------------------------------------------------------------------------------------------------------------------- |
+| `enabled`                        | `false` | Boolean. When disabled or omitted, routing uses `minTriggerChars` directly.                                                             |
+| `threshold`                      | `0.5`   | Finite number from 0 to 1 inclusive. Minimum probability needed to start discovery.                                                     |
+| `timeoutMs`                      | `1500`  | Integer from 100 to 30,000 ms. This budget is separate from skill search and selection.                                                 |
+| `minChars`                       | `2`     | Positive integer. Requests shorter than this many trimmed UTF-16 code units skip the gate and dynamic routing.                          |
+| `contextTurns`                   | `2`     | Integer from 0 to 5. Number of preceding sanitized user or assistant messages included as evidence. Zero sends only the latest request. |
 
 The gate sends up to 4,000 UTF-16 code units of the latest request and up to 500 per preceding message. Same-turn prompt rebuilds share one gate call. The gate uses the same Decision model precedence as candidate selection, and an eligible turn can make a separate candidate selection call after it passes. If the gate is unavailable, reaches its deadline, returns an invalid answer, or encounters a provider error, the original `minTriggerChars` rule applies. Hook, turn, and lifecycle cancellation stop dynamic routing.
+
+Discord Activity can consume `skill-harness.pipeline` events on the `plugin:skill-harness` stream. Eligible nonblank requests below the active length floor emit a zero-duration pipeline skip with `below_min_chars` or `below_min_trigger_chars`. A gate evaluation emits `decision/started`. Admission emits `decision/completed`, and rejection emits `pipeline/skipped` with either `below_threshold` or the fallback length floor. Accepted scores include their probability and threshold. Fallbacks use `timeout`, `unavailable`, `error`, or `invalid` in `decisionReason`. Blank or ineligible turns and turns with a zero injection limit emit no routing events. Cancellation ends evaluation without a terminal gate outcome.
 
 ### Agent tools
 

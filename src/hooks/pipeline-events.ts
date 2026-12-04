@@ -1,15 +1,17 @@
 import { safeErrorClassification } from "../error-diagnostics.js";
 import { emitAgentEvent as emitHostAgentEvent } from "openclaw/plugin-sdk/agent-harness-runtime";
 import { logger } from "../../api.js";
+import type { DecisionFallbackReason } from "../classification/selection-runtime.js";
 import { roundToDecimals } from "../normalize.js";
 import type { PluginHookAgentContext } from "./types.js";
 
 const SKILL_HARNESS_EVENT_STREAM = "plugin:skill-harness";
 const SKILL_HARNESS_EVENT_KIND = "skill-harness.pipeline";
 
-export type PipelinePhase = "pipeline" | "name-match" | "search" | "rerank";
+export type PipelinePhase =
+  "pipeline" | "decision" | "name-match" | "search" | "rerank";
 
-export type PipelineState = "started" | "completed" | "failed";
+export type PipelineState = "started" | "completed" | "failed" | "skipped";
 
 export type SkillCandidatePoolFallbackReason =
   | "name-channel-unavailable"
@@ -24,6 +26,14 @@ export type PipelineMetadata = {
   keywords?: string[];
   changed?: boolean;
   reason?: string | string[];
+  decision?: "allow" | "skip" | "fallback";
+  decisionReason?:
+    | "below_threshold"
+    | "below_min_chars"
+    | "below_min_trigger_chars"
+    | DecisionFallbackReason;
+  probability?: number;
+  threshold?: number;
   confidence?: number;
   result?: string | string[];
   error?: string;
@@ -44,6 +54,15 @@ export type PipelineMetadata = {
   matches?: { name: string; score: number }[];
   hits?: { id: string; semanticScore: number | null }[];
 };
+
+function validatedProbability(value: unknown): number | undefined {
+  return typeof value === "number" &&
+    Number.isFinite(value) &&
+    value >= 0 &&
+    value <= 1
+    ? value
+    : undefined;
+}
 
 function cleanPipelineEventData(
   data: Record<string, unknown>,
@@ -92,6 +111,8 @@ export function emitPipelineEvent(
       state,
       sessionKey,
       ...metadata,
+      probability: validatedProbability(metadata.probability),
+      threshold: validatedProbability(metadata.threshold),
     };
     if (confidence !== undefined) {
       rawData.confidence = confidence;

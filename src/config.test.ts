@@ -13,7 +13,7 @@ import {
 } from "./constants.js";
 
 describe("resolveConfig", () => {
-  describe("routing.decisionGate", () => {
+  describe("routing.decision", () => {
     const defaults = {
       enabled: false,
       threshold: 0.5,
@@ -23,10 +23,10 @@ describe("resolveConfig", () => {
     };
 
     it("defaults to disabled and fills partial settings", () => {
-      expect(resolveConfig({}).routing.decisionGate).toEqual(defaults);
+      expect(resolveConfig({}).routing.decision).toEqual(defaults);
       expect(
-        resolveConfig({ routing: { decisionGate: { enabled: true } } }).routing
-          .decisionGate,
+        resolveConfig({ routing: { decision: { enabled: true } } }).routing
+          .decision,
       ).toEqual({ ...defaults, enabled: true });
     });
 
@@ -45,10 +45,10 @@ describe("resolveConfig", () => {
         minChars: 12,
         contextTurns: 5,
       },
-    ])("preserves valid settings %j", (decisionGate) => {
-      expect(
-        resolveConfig({ routing: { decisionGate } }).routing.decisionGate,
-      ).toEqual(decisionGate);
+    ])("preserves valid settings %j", (decision) => {
+      expect(resolveConfig({ routing: { decision } }).routing.decision).toEqual(
+        decision,
+      );
     });
 
     it.each([
@@ -79,16 +79,22 @@ describe("resolveConfig", () => {
         minChars: Infinity,
         contextTurns: "1",
       },
-    ])("defaults invalid fields in %j", (decisionGate) => {
-      expect(
-        resolveConfig({ routing: { decisionGate } }).routing.decisionGate,
-      ).toEqual(defaults);
+    ])("defaults invalid fields in %j", (decision) => {
+      expect(resolveConfig({ routing: { decision } }).routing.decision).toEqual(
+        defaults,
+      );
+    });
+
+    it("rejects the retired routing key", () => {
+      expect(() =>
+        resolveConfig({ routing: { decisionGate: { enabled: true } } }),
+      ).toThrow();
     });
 
     it.each([null, false, [], { unknown: true }])(
       "rejects invalid blocks %j",
-      (decisionGate) => {
-        expect(() => resolveConfig({ routing: { decisionGate } })).toThrow();
+      (decision) => {
+        expect(() => resolveConfig({ routing: { decision } })).toThrow();
       },
     );
   });

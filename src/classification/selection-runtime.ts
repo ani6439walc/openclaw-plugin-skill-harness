@@ -83,7 +83,14 @@ function supportedInput(batch: DecisionBatch): boolean {
   );
 }
 
-export async function evaluateSelection(params: {
+export type DecisionFallbackReason =
+  "timeout" | "unavailable" | "error" | "invalid";
+
+type SelectionOutcome =
+  | { status: "ok"; result: unknown }
+  | { status: "fallback"; reason: DecisionFallbackReason };
+
+type SelectionParams = {
   api: OpenClawPluginApi;
   agentId: string;
   batch: DecisionBatch;
@@ -94,7 +101,18 @@ export async function evaluateSelection(params: {
   assertCurrent?: () => void;
   assertActive?: () => void;
   legacy?: () => Promise<unknown>;
-}): Promise<unknown | undefined> {
+};
+
+export async function evaluateSelection(
+  params: SelectionParams,
+): Promise<unknown> {
+  const outcome = await evaluateSelectionWithOutcome(params);
+  return outcome.status === "ok" ? outcome.result : undefined;
+}
+
+export async function evaluateSelectionWithOutcome(
+  params: SelectionParams,
+): Promise<SelectionOutcome> {
   const assertActive = () => {
     params.signal.throwIfAborted();
     params.assertActive?.();
@@ -105,7 +123,7 @@ export async function evaluateSelection(params: {
     assertActive();
     if (!supportedInput(params.batch)) {
       logger.warn("selection unavailable reason=unsupported-input");
-      return undefined;
+      return { status: "fallback", reason: "unavailable" };
     }
     const config = params.api.config;
     const route = selectDecisionRoute(
@@ -114,9 +132,13 @@ export async function evaluateSelection(params: {
     );
     assertActive();
     if (route === "legacy") {
-      const result = await params.legacy?.();
+      if (!params.legacy) {
+        logger.warn("selection unavailable route=legacy reason=not-configured");
+        return { status: "fallback", reason: "unavailable" };
+      }
+      const result = await params.legacy();
       assertActive();
-      return result;
+      return { status: "ok", result };
     }
     const outcome = await params.api.runtime.decisions.evaluate(params.batch, {
       agentId: params.agentId,
@@ -127,7 +149,8 @@ export async function evaluateSelection(params: {
       ...(params.assertCurrent ? { assertCurrent: params.assertCurrent } : {}),
     });
     assertActive();
-    if (outcome?.status === "ok") return outcome.result;
+    if (outcome?.status === "ok")
+      return { status: "ok", result: outcome.result };
     const reason =
       outcome?.status === "unavailable" &&
       hostUnavailableReasons.has(outcome.reason)
@@ -136,12 +159,18 @@ export async function evaluateSelection(params: {
     logger.warn(
       `selection unavailable route=host reason=${reason} questionCount=${Object.keys(params.batch.questions).length}`,
     );
-    return undefined;
+    if (outcome?.status === "unavailable") {
+      return {
+        status: "fallback",
+        reason: reason === "deadline" ? "timeout" : "unavailable",
+      };
+    }
+    return { status: "fallback", reason: "invalid" };
   } catch (error) {
     params.signal.throwIfAborted();
     params.assertCurrent?.();
     if (error instanceof Error && error.name === "AbortError") throw error;
     logger.warn("selection unavailable reason=operation-failed");
-    return undefined;
+    return { status: "fallback", reason: "error" };
   }
 }

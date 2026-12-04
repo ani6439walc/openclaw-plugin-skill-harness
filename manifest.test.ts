@@ -81,8 +81,8 @@ describe("skill-harness manifest", () => {
 
   it("validates an optional, strict routing decision gate", () => {
     const routing = manifest.configSchema.properties.routing;
-    const gate = routing.properties.decisionGate;
-    expect(gate).toMatchObject({
+    const decisionSchema = routing.properties.decision;
+    expect(decisionSchema).toMatchObject({
       type: "object",
       additionalProperties: false,
       properties: {
@@ -98,7 +98,7 @@ describe("skill-harness manifest", () => {
         contextTurns: { type: "integer", minimum: 0, maximum: 5, default: 2 },
       },
     });
-    for (const field of Object.values(gate.properties))
+    for (const field of Object.values(decisionSchema.properties))
       expect(field).toHaveProperty("description", expect.any(String));
     const validator = createJsonSchemaValidatorProvider({
       dialect: "draft7",
@@ -106,9 +106,9 @@ describe("skill-harness manifest", () => {
     }).getValidator(routing);
     for (const config of [
       {},
-      { decisionGate: {} },
+      { decision: {} },
       {
-        decisionGate: {
+        decision: {
           enabled: true,
           threshold: 1,
           timeoutMs: 30_000,
@@ -119,7 +119,9 @@ describe("skill-harness manifest", () => {
     ]) {
       expect(validator.check(config)).toBe(true);
     }
-    for (const decisionGate of [
+    expect(validator.check({ decisionGate: { enabled: true } })).toBe(false);
+    expect(validator.check({ decision: {}, decisionGate: {} })).toBe(false);
+    for (const decision of [
       null,
       { enabled: "true" },
       { threshold: -0.01 },
@@ -134,7 +136,7 @@ describe("skill-harness manifest", () => {
       { contextTurns: 2.5 },
       { unknown: true },
     ]) {
-      expect(validator.check({ decisionGate })).toBe(false);
+      expect(validator.check({ decision })).toBe(false);
     }
   });
 
