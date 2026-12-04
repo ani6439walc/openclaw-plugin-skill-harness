@@ -403,6 +403,85 @@ describe("prompt routing Decision gate", () => {
     ).not.toHaveProperty("reason");
   });
 
+  it("passes the custom recent window to Decision after removing the current user echo", async () => {
+    const f = gateFixture({
+      queryMode: "recent",
+      contextWindow: {
+        user: { turns: 3, chars: 40 },
+        assistant: { turns: 2, chars: 60 },
+      },
+    });
+    f.evaluate.mockResolvedValue(gateResponse(0.1));
+    const messages = ["old", "first", "second"].flatMap((label) => [
+      { role: "user", content: label + "u".repeat(80) },
+      { role: "assistant", content: label + "a".repeat(80) },
+    ]);
+    await f.handlers.onBeforePromptBuild(
+      {
+        ...request("繼續"),
+        messages: [
+          ...messages,
+          {
+            role: "user",
+            content:
+              "<active_memory_plugin>private</active_memory_plugin> 繼續",
+          },
+        ],
+      },
+      ctx,
+    );
+    expect(f.evaluate.mock.calls[0][0].state).toEqual({
+      latest_message: "繼續",
+      recent_turns: [
+        { role: "user", text: "first" + "u".repeat(20) + " (truncated...)" },
+        {
+          role: "assistant",
+          text: "first" + "a".repeat(40) + " (truncated...)",
+        },
+        { role: "user", text: "second" + "u".repeat(19) + " (truncated...)" },
+        {
+          role: "assistant",
+          text: "second" + "a".repeat(39) + " (truncated...)",
+        },
+      ],
+    });
+  });
+
+  it.each([
+    { historyLength: 40, expectedTurns: 20 },
+    { historyLength: 1_500, expectedTurns: 12 },
+  ])(
+    "caps full history of $historyLength-unit turns to the newest $expectedTurns turns",
+    async ({ historyLength, expectedTurns }) => {
+      const f = gateFixture({
+        queryMode: "full",
+        contextWindow: { user: { turns: 0 }, assistant: { turns: 0 } },
+      });
+      f.evaluate.mockResolvedValue(gateResponse(0.1));
+      const history = Array.from({ length: 32 }, (_, index) => ({
+        role: index % 2 === 0 ? "user" : "assistant",
+        content: `${index}:`.padEnd(historyLength, "x"),
+      }));
+      await f.handlers.onBeforePromptBuild(
+        {
+          ...request("繼續"),
+          messages: [...history, { role: "user", content: "繼續" }],
+        },
+        ctx,
+      );
+      expect(f.evaluate).toHaveBeenCalledOnce();
+      expect(f.evaluate.mock.calls[0][0].state).toEqual({
+        latest_message: "繼續",
+        recent_turns: history
+          .slice(-expectedTurns)
+          .map(({ role, content }) => ({
+            role,
+            text: content.slice(0, 1_000),
+          })),
+      });
+    },
+  );
+
   it("reports a threshold skip without discovery or routing persistence", async () => {
     const f = gateFixture();
     f.evaluate.mockResolvedValue(gateResponse(0.49));

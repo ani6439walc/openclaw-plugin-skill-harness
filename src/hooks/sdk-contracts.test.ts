@@ -45,7 +45,10 @@ const ctx = {
   trigger: "user",
 };
 
-function promptHarness(configInput: Record<string, unknown> = {}) {
+function promptHarness(
+  configInput: Record<string, unknown> = {},
+  api?: HookDeps["api"],
+) {
   const tracker = {
     preparePromptTurn: vi.fn(async () => ({
       status: "applied",
@@ -61,6 +64,7 @@ function promptHarness(configInput: Record<string, unknown> = {}) {
     skillSearch,
     selector,
     handlers: createHandlers({
+      ...(api ? { api } : {}),
       config: () => resolveConfig(configInput),
       tracker: tracker as never,
       qmdSkillIndex: { search: skillSearch } as never,
@@ -70,6 +74,45 @@ function promptHarness(configInput: Record<string, unknown> = {}) {
 }
 
 describe("SDK current request contract", () => {
+  it("sends only the explicit current request to Decision in message mode", async () => {
+    const evaluate = vi.fn(async () => ({
+      status: "ok",
+      result: {
+        answers: {
+          needs_skill_routing: { type: "boolean", probabilityTrue: 0 },
+        },
+      },
+    }));
+    const h = promptHarness(
+      { routing: { queryMode: "message", decision: { enabled: true } } },
+      {
+        config: { agents: { defaults: { decisionModel: "fixture/decision" } } },
+        runtime: { decisions: { evaluate } },
+      } as unknown as HookDeps["api"],
+    );
+    await h.handlers.onBeforePromptBuild(
+      {
+        currentUserMessage: "  Inspect this deployment  ",
+        currentUserMessageId: "message-only-admission",
+        prompt: "Reconstructed prompt with prior context.",
+        messages: [
+          { role: "user", content: "Prior request" },
+          { role: "assistant", content: "Prior reply" },
+          { role: "user", content: "Inspect this deployment" },
+        ],
+      },
+      ctx,
+    );
+    expect(evaluate).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        state: { latest_message: "Inspect this deployment" },
+      }),
+      expect.objectContaining({
+        purpose: "skill-harness.routing-decision-gate",
+      }),
+    );
+  });
+
   it.each([
     [undefined, " 繼續 ", false],
     [5, "幫我看一下", true],

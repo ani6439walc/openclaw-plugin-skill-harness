@@ -1,9 +1,6 @@
 import type { OpenClawPluginApi } from "../../api.js";
-import type { ResolvedSkillHarnessPluginConfig } from "../types.js";
-import {
-  extractRecentTurns,
-  sanitizePromptInput,
-} from "./conversation-turns.js";
+import type { RecentTurn, ResolvedSkillHarnessPluginConfig } from "../types.js";
+import { sanitizePromptInput } from "./conversation-turns.js";
 import {
   readBooleanAnswers,
   type BooleanDecisionBatch,
@@ -18,23 +15,35 @@ const questionKey = "needs_skill_routing";
 
 function buildGateBatch(
   latest: string,
-  messages: unknown[] | undefined,
-  contextTurns: number,
+  conversation: RecentTurn[],
 ): BooleanDecisionBatch {
+  const turns = [...conversation];
+  const last = turns.at(-1);
+  if (
+    last?.role === "user" &&
+    (last.text === latest || last.text === sanitizePromptInput(latest))
+  ) {
+    turns.pop();
+  }
+
+  const recentTurns: RecentTurn[] = [];
+  let remainingChars = 12_000;
+  for (
+    let index = turns.length - 1;
+    index >= 0 && recentTurns.length < 20;
+    index--
+  ) {
+    const { role, text } = turns[index];
+    const boundedText = text.slice(0, 1_000);
+    if (boundedText.length > remainingChars) break;
+    recentTurns.push({ role, text: boundedText });
+    remainingChars -= boundedText.length;
+  }
+
   const state: BooleanDecisionBatch["state"] = {
     latest_message: latest.slice(0, 4_000),
   };
-  if (contextTurns > 0) {
-    const turns = extractRecentTurns(messages);
-    const last = turns.at(-1);
-    if (last?.role === "user" && last.text === sanitizePromptInput(latest))
-      turns.pop();
-    if (turns.length)
-      state.recent_turns = turns.slice(-contextTurns).map(({ role, text }) => ({
-        role,
-        text: text.slice(0, 500),
-      }));
-  }
+  if (recentTurns.length) state.recent_turns = recentTurns.reverse();
   return {
     state,
     questions: {
@@ -62,13 +71,13 @@ export async function evaluateRoutingDecisionGate(params: {
   config: ResolvedSkillHarnessPluginConfig;
   agentId: string;
   latestUserMessage: string;
-  messages: unknown[] | undefined;
+  conversation: RecentTurn[];
   signal: AbortSignal;
   assertCurrent: () => void;
   trackEvaluation?: (evaluation: Promise<unknown>) => void;
 }): Promise<RoutingDecisionResult> {
   const { api, config } = params;
-  const { timeoutMs, contextTurns } = config.routing.decision;
+  const { timeoutMs } = config.routing.decision;
   const parent = api.lifecycle?.signal
     ? AbortSignal.any([params.signal, api.lifecycle.signal])
     : params.signal;
@@ -102,8 +111,7 @@ export async function evaluateRoutingDecisionGate(params: {
   try {
     const batch = buildGateBatch(
       params.latestUserMessage.trim(),
-      params.messages,
-      contextTurns,
+      params.conversation,
     );
     const endpoint = config.decisionModel;
     const evaluation = evaluateSelectionWithOutcome({

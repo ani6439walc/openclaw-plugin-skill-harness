@@ -95,7 +95,6 @@ describe("skill-harness manifest", () => {
           default: 1_500,
         },
         minChars: { type: "integer", minimum: 1, default: 2 },
-        contextTurns: { type: "integer", minimum: 0, maximum: 5, default: 2 },
       },
     });
     for (const field of Object.values(decisionSchema.properties))
@@ -113,7 +112,6 @@ describe("skill-harness manifest", () => {
           threshold: 1,
           timeoutMs: 30_000,
           minChars: 1,
-          contextTurns: 0,
         },
       },
     ]) {
@@ -121,6 +119,8 @@ describe("skill-harness manifest", () => {
     }
     expect(validator.check({ decisionGate: { enabled: true } })).toBe(false);
     expect(validator.check({ decision: {}, decisionGate: {} })).toBe(false);
+    expect(decisionSchema.properties).not.toHaveProperty("contextTurns");
+    expect(validator.check({ decision: { contextTurns: 2 } })).toBe(false);
     for (const decision of [
       null,
       { enabled: "true" },
@@ -131,9 +131,6 @@ describe("skill-harness manifest", () => {
       { timeoutMs: 1500.5 },
       { minChars: 0 },
       { minChars: 1.5 },
-      { contextTurns: -1 },
-      { contextTurns: 6 },
-      { contextTurns: 2.5 },
       { unknown: true },
     ]) {
       expect(validator.check({ decision })).toBe(false);

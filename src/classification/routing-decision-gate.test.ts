@@ -2,6 +2,7 @@ import { TypeSafeClient } from "@typesafe-ai/sdk";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { OpenClawPluginApi } from "../../api.js";
 import { resolveConfig } from "../config.js";
+import type { RecentTurn } from "../types.js";
 import { evaluateRoutingDecisionGate } from "./routing-decision-gate.js";
 
 vi.mock("@typesafe-ai/sdk", () => ({ TypeSafeClient: vi.fn() }));
@@ -35,6 +36,13 @@ function fixture(agentModel: string | undefined = "host/model") {
   const controller = new AbortController();
   const lifecycle = new AbortController();
   const assertCurrent = vi.fn();
+  const conversation: RecentTurn[] = [
+    { role: "user", text: "older" },
+    { role: "assistant", text: "older answer" },
+    { role: "user", text: "please fix" },
+    { role: "assistant", text: "proposed fix" },
+    { role: "user", text: "繼續" },
+  ];
   const params = {
     api: {
       config: {
@@ -48,17 +56,7 @@ function fixture(agentModel: string | undefined = "host/model") {
     } as unknown as OpenClawPluginApi,
     agentId: "main",
     latestUserMessage: "  繼續  ",
-    messages: [
-      { role: "user", content: "older" },
-      { role: "assistant", content: "older answer" },
-      {
-        role: "user",
-        content:
-          "<active_memory_plugin>private</active_memory_plugin> please fix",
-      },
-      { role: "assistant", content: "proposed fix" },
-      { role: "user", content: "繼續" },
-    ],
+    conversation,
     config,
     signal: controller.signal,
     assertCurrent,
@@ -73,7 +71,7 @@ afterEach(() => {
 });
 
 describe("routing Decision gate", () => {
-  it("sends the calibrated question and sanitized preceding context with the host options", async () => {
+  it("sends the supplied conversation and calibrated question with the host options", async () => {
     const f = fixture();
     expect(await evaluateRoutingDecisionGate(f.params)).toEqual({
       status: "ok",
@@ -84,6 +82,8 @@ describe("routing Decision gate", () => {
         state: {
           latest_message: "繼續",
           recent_turns: [
+            { role: "user", text: "older" },
+            { role: "assistant", text: "older answer" },
             { role: "user", text: "please fix" },
             { role: "assistant", text: "proposed fix" },
           ],
@@ -99,6 +99,10 @@ describe("routing Decision gate", () => {
         assertCurrent: expect.any(Function),
       },
     );
+    expect(f.params.conversation.at(-1)).toEqual({
+      role: "user",
+      text: "繼續",
+    });
     expect(TypeSafeClient).not.toHaveBeenCalled();
   });
 
@@ -108,31 +112,62 @@ describe("routing Decision gate", () => {
     await evaluateRoutingDecisionGate({
       ...f.params,
       latestUserMessage: `  ${text}  `,
-      messages: [{ role: "user", content: "🐶".repeat(300) }],
+      conversation: [{ role: "user", text: "🐶".repeat(600) }],
     });
     expect(f.evaluate.mock.calls[0][0].state).toEqual({
       latest_message: "🐱".repeat(2_000),
-      recent_turns: [{ role: "user", text: "🐶".repeat(250) }],
+      recent_turns: [{ role: "user", text: "🐶".repeat(500) }],
     });
   });
 
-  it.each([0, 2])(
-    "omits history when disabled or empty (%s)",
-    async (contextTurns) => {
+  it.each([
+    { conversation: [] },
+    { conversation: [{ role: "user", text: "繼續" }] },
+  ])(
+    "omits history when no preceding turns remain ($conversation)",
+    async ({ conversation }) => {
       const f = fixture();
-      f.params.config.routing.decision.contextTurns = contextTurns;
       await evaluateRoutingDecisionGate({
         ...f.params,
-        messages:
-          contextTurns === 0
-            ? f.params.messages
-            : [{ role: "user", content: "繼續" }],
+        conversation,
       });
       expect(f.evaluate.mock.calls[0][0].state).toEqual({
         latest_message: "繼續",
       });
     },
   );
+
+  it("drops only a trailing user echo of the sanitized latest message", async () => {
+    const f = fixture();
+    const prior = [
+      { role: "user", text: "繼續" },
+      { role: "assistant", text: "繼續" },
+    ];
+    await evaluateRoutingDecisionGate({
+      ...f.params,
+      latestUserMessage:
+        "<active_memory_plugin>metadata</active_memory_plugin> 繼續",
+      conversation: [...prior, { role: "user", text: "繼續" }],
+    });
+    expect(f.evaluate.mock.calls[0][0].state.recent_turns).toEqual(prior);
+  });
+
+  it("keeps a chronological tail without shortening a turn to fill the remaining budget", async () => {
+    const f = fixture();
+    const newest = Array.from({ length: 12 }, (_, index) => ({
+      role: "assistant",
+      text: String(index % 10).repeat(990),
+    }));
+    await evaluateRoutingDecisionGate({
+      ...f.params,
+      conversation: [
+        { role: "user", text: "older" },
+        { role: "assistant", text: "x".repeat(121) },
+        ...newest,
+      ],
+    });
+    expect(f.evaluate.mock.calls[0][0].state.recent_turns).toEqual(newest);
+  });
 
   it("uses the plugin TypeSafe transport with noul and zero retries on the legacy route", async () => {
     const f = fixture(" ");

@@ -82,7 +82,6 @@ const DEFAULT_DECISION: ResolvedRoutingDecisionConfig = {
   threshold: 0.5,
   timeoutMs: 1_500,
   minChars: 2,
-  contextTurns: 2,
 };
 
 const DEFAULT_ROUTING: ResolvedRoutingConfig = {
@@ -292,12 +291,6 @@ const RoutingDecisionSchema = z
       .max(30_000)
       .catch(DEFAULT_DECISION.timeoutMs),
     minChars: z.number().int().min(1).catch(DEFAULT_DECISION.minChars),
-    contextTurns: z
-      .number()
-      .int()
-      .min(0)
-      .max(5)
-      .catch(DEFAULT_DECISION.contextTurns),
   })
   .strict()
   .default(DEFAULT_DECISION);
