@@ -19,7 +19,6 @@ describe("resolveConfig", () => {
       threshold: 0.5,
       timeoutMs: 1_500,
       minChars: 2,
-      contextTurns: 2,
     };
 
     it("defaults to disabled and fills partial settings", () => {
@@ -36,14 +35,12 @@ describe("resolveConfig", () => {
         threshold: 0,
         timeoutMs: 100,
         minChars: 1,
-        contextTurns: 0,
       },
       {
         enabled: false,
         threshold: 1,
         timeoutMs: 30_000,
         minChars: 12,
-        contextTurns: 5,
       },
     ])("preserves valid settings %j", (decision) => {
       expect(resolveConfig({ routing: { decision } }).routing.decision).toEqual(
@@ -57,27 +54,23 @@ describe("resolveConfig", () => {
         threshold: NaN,
         timeoutMs: 99,
         minChars: 0,
-        contextTurns: -1,
       },
       {
         enabled: null,
         threshold: Infinity,
         timeoutMs: 30_001,
         minChars: 1.5,
-        contextTurns: 6,
       },
       {
         enabled: 1,
         threshold: -0.1,
         timeoutMs: 100.5,
         minChars: "1",
-        contextTurns: 1.5,
       },
       {
         threshold: 1.1,
         timeoutMs: "100",
         minChars: Infinity,
-        contextTurns: "1",
       },
     ])("defaults invalid fields in %j", (decision) => {
       expect(resolveConfig({ routing: { decision } }).routing.decision).toEqual(
@@ -89,6 +82,12 @@ describe("resolveConfig", () => {
       expect(() =>
         resolveConfig({ routing: { decisionGate: { enabled: true } } }),
       ).toThrow();
+    });
+
+    it("rejects the retired Decision context setting", () => {
+      expect(() =>
+        resolveConfig({ routing: { decision: { contextTurns: 2 } } }),
+      ).toThrow(/contextTurns/);
     });
 
     it.each([null, false, [], { unknown: true }])(

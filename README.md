@@ -241,15 +241,16 @@ When upgrading an existing configuration, move the former Decision gate block to
 }
 ```
 
-| Setting under `routing.decision` | Default | Accepted values and behavior                                                                                                            |
-| -------------------------------- | ------- | --------------------------------------------------------------------------------------------------------------------------------------- |
-| `enabled`                        | `false` | Boolean. When disabled or omitted, routing uses `minTriggerChars` directly.                                                             |
-| `threshold`                      | `0.5`   | Finite number from 0 to 1 inclusive. Minimum probability needed to start discovery.                                                     |
-| `timeoutMs`                      | `1500`  | Integer from 100 to 30,000 ms. This budget is separate from skill search and selection.                                                 |
-| `minChars`                       | `2`     | Positive integer. Requests shorter than this many trimmed UTF-16 code units skip the gate and dynamic routing.                          |
-| `contextTurns`                   | `2`     | Integer from 0 to 5. Number of preceding sanitized user or assistant messages included as evidence. Zero sends only the latest request. |
+| Setting under `routing.decision` | Default | Accepted values and behavior                                                                                   |
+| -------------------------------- | ------- | -------------------------------------------------------------------------------------------------------------- |
+| `enabled`                        | `false` | Boolean. When disabled or omitted, routing uses `minTriggerChars` directly.                                    |
+| `threshold`                      | `0.5`   | Finite number from 0 to 1 inclusive. Minimum probability needed to start discovery.                            |
+| `timeoutMs`                      | `1500`  | Integer from 100 to 30,000 ms. This budget is separate from skill search and selection.                        |
+| `minChars`                       | `2`     | Positive integer. Requests shorter than this many trimmed UTF-16 code units skip the gate and dynamic routing. |
 
-The gate sends up to 4,000 UTF-16 code units of the latest request and up to 500 per preceding message. Same-turn prompt rebuilds share one gate call. The gate uses the same Decision model precedence as candidate selection, and an eligible turn can make a separate candidate selection call after it passes. If the gate is unavailable, reaches its deadline, returns an invalid answer, or encounters a provider error, the original `minTriggerChars` rule applies. Hook, turn, and lifecycle cancellation stop dynamic routing.
+The gate sends up to 4,000 UTF-16 code units of the latest request and reuses the routing conversation selected by `routing.queryMode`. The `message` mode sends only the latest request. The `recent` mode follows the separate user and assistant turn and character limits in `routing.contextWindow`. The `full` mode starts from all sanitized user and assistant turns. The gate drops a trailing user message that matches the current request and bounds the remaining history to the newest 20 turns, up to 1,000 UTF-16 code units per turn and 12,000 across all turns. These caps also apply to large recent windows.
+
+Same-turn prompt rebuilds share one gate call. The gate uses the same Decision model precedence as candidate selection, and an eligible turn can make a separate candidate selection call after it passes. If the gate is unavailable, reaches its deadline, returns an invalid answer, or encounters a provider error, the original `minTriggerChars` rule applies. Hook, turn, and lifecycle cancellation stop dynamic routing.
 
 Discord Activity can consume `skill-harness.pipeline` events on the `plugin:skill-harness` stream. Eligible nonblank requests below the active length floor emit a zero-duration pipeline skip with `below_min_chars` or `below_min_trigger_chars`. A gate evaluation emits `decision/started`. Admission emits `decision/completed`, and rejection emits `pipeline/skipped` with either `below_threshold` or the fallback length floor. Accepted scores include their probability and threshold. Fallbacks use `timeout`, `unavailable`, `error`, or `invalid` in `decisionReason`. Blank or ineligible turns and turns with a zero injection limit emit no routing events. Cancellation ends evaluation without a terminal gate outcome.
 

@@ -317,7 +317,7 @@
           },
           "decision": {
             "type": "object",
-            "description": "Optional Decision evaluation before dynamic skill discovery.",
+            "description": "Optional Decision evaluation before dynamic skill discovery using the routing conversation context.",
             "additionalProperties": false,
             "properties": {
               "enabled": {
@@ -344,13 +344,6 @@
                 "minimum": 1,
                 "default": 2,
                 "description": "Minimum trimmed current request length in UTF-16 code units before evaluating the gate."
-              },
-              "contextTurns": {
-                "type": "integer",
-                "minimum": 0,
-                "maximum": 5,
-                "default": 2,
-                "description": "Maximum number of preceding sanitized user or assistant messages sent as gate evidence."
               }
             },
             "default": {}

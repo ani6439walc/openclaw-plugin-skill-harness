@@ -77,7 +77,6 @@ export interface ResolvedRoutingDecisionConfig {
   threshold: number;
   timeoutMs: number;
   minChars: number;
-  contextTurns: number;
 }
 
 export type ResolvedRoutingConfig = {

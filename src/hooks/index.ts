@@ -1774,7 +1774,7 @@ export function createHookHandlers(deps: HookDeps) {
               config: refreshedConfig,
               agentId: routing.effectiveAgentId,
               latestUserMessage,
-              messages: event.messages,
+              conversation,
               signal: turnSignal,
               assertCurrent: assertTurnCurrent,
               trackEvaluation: (evaluation) => {
