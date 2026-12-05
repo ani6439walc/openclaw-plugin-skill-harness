@@ -1,3 +1,4 @@
+import type { TURN_CONTEXT_MODES } from "./plugin-config.js";
 export type ThinkLevel =
   "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "adaptive" | "max";
 
@@ -77,7 +78,10 @@ export interface ResolvedRoutingDecisionConfig {
   minChars: number;
 }
 
+export type TurnContextMode = (typeof TURN_CONTEXT_MODES)[number];
+
 export type ResolvedRoutingConfig = {
+  turnContextMode: TurnContextMode;
   minTriggerChars: number;
   decision: ResolvedRoutingDecisionConfig;
   scope: ResolvedRoutingScopeConfig;

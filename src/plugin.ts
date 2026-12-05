@@ -17,6 +17,7 @@ import {
   createIntentReviewScheduler,
   isReviewSessionActive,
 } from "./review/scheduler.js";
+import { getOrCreateTurnContextRegistry } from "./hooks/turn-context-registry.js";
 import { TurnAssociationRegistry } from "./hooks/turn-associations.js";
 import { createReviewToolRegistry } from "./review/tool-bindings.js";
 import { createBackgroundRunner } from "./subagent-runtime.js";
@@ -122,26 +123,29 @@ export function createPlugin(
     openClawConfig: getOpenClawConfig(),
   });
 
-  const refreshLiveConfigFromRuntime = (): ResolvedSkillHarnessPluginConfig => {
-    const livePluginConfig = canAccessRuntime
-      ? readPluginConfig(getRuntimeConfig(), PLUGIN_ID)
-      : api.pluginConfig;
-    const sdkPluginConfig = {
-      ...registrationPluginConfig,
-      ...livePluginConfig,
-    };
-    config = resolveConfig(sdkPluginConfig, {
-      openClawConfig: getOpenClawConfig(),
-    });
-    return config;
-  };
-
   return definePluginEntry({
     id: PLUGIN_ID,
     name: "Skill Harness",
     description:
       "Discovers relevant skills before replies and injects routing context via before_prompt_build hook.",
     register() {
+      let syncContributor: (() => void) | undefined;
+      const refreshLiveConfigFromRuntime =
+        (): ResolvedSkillHarnessPluginConfig => {
+          const livePluginConfig = canAccessRuntime
+            ? readPluginConfig(getRuntimeConfig(), PLUGIN_ID)
+            : api.pluginConfig;
+          const sdkPluginConfig = {
+            ...registrationPluginConfig,
+            ...livePluginConfig,
+          };
+          config = resolveConfig(sdkPluginConfig, {
+            openClawConfig: getOpenClawConfig(),
+          });
+          syncContributor?.();
+          return config;
+        };
+
       const getWorkingSetSkills = createWorkingSetSkillsResolver(
         refreshLiveConfigFromRuntime,
       );
@@ -325,11 +329,14 @@ export function createPlugin(
         signal: api.lifecycle?.signal,
         runInBackgroundContext,
       });
+      let unregisterContributor: (() => void) | undefined;
       let stopPromptWork: (() => Promise<void>) | undefined;
       let stopping: Promise<void> | undefined;
       const stopBackgroundWork = (): Promise<void> => {
         if (stopping) return stopping;
         disposed = true;
+        unregisterContributor?.();
+        unregisterContributor = undefined;
         if (!backgroundAbortController.signal.aborted) {
           backgroundAbortController.abort(
             api.lifecycle?.signal?.aborted
@@ -388,6 +395,19 @@ export function createPlugin(
       };
 
       const handlers = createHookHandlers(deps);
+      syncContributor = () => {
+        if (disposed || !ownsBackgroundWork) return;
+        if (config.routing.turnContextMode === "hook") {
+          unregisterContributor?.();
+          unregisterContributor = undefined;
+        } else if (!unregisterContributor) {
+          unregisterContributor = getOrCreateTurnContextRegistry().register({
+            id: PLUGIN_ID,
+            priority: 20,
+            prepareTurnContext: handlers.prepareSkillRoutingTurnContext,
+          });
+        }
+      };
       stopPromptWork = handlers.disposePromptWork;
       // The lifecycle may already have aborted before hooks were installed.
       if (disposed) void stopPromptWork();

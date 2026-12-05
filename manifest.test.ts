@@ -80,6 +80,26 @@ describe("skill-harness manifest", () => {
     });
   });
 
+  it("validates embedded turn context modes in both plugin config schemas", () => {
+    const schema = manifest.configSchema.properties.routing;
+    const validator = createJsonSchemaValidatorProvider({
+      dialect: "draft7",
+      formats: new Map(),
+    }).getValidator(schema);
+    expect(schema.properties.turnContextMode.default).toBe("hook");
+    expect(resolveConfig({ routing: {} }).routing.turnContextMode).toBe("hook");
+    for (const turnContextMode of ["hook", "context-engine", "auto"]) {
+      expect(validator.check({ turnContextMode })).toBe(true);
+      expect(
+        resolveConfig({ routing: { turnContextMode } }).routing.turnContextMode,
+      ).toBe(turnContextMode);
+    }
+    for (const turnContextMode of ["invalid", null, false, 42]) {
+      expect(validator.check({ turnContextMode })).toBe(false);
+      expect(() => resolveConfig({ routing: { turnContextMode } })).toThrow();
+    }
+  });
+
   it("validates an optional, strict routing decision gate", () => {
     const routing = manifest.configSchema.properties.routing;
     const decisionSchema = routing.properties.decision;

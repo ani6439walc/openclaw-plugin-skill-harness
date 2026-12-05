@@ -6,6 +6,8 @@ import {
 import {
   sanitizeConversationText,
   sanitizeHistoricalIntentInput,
+  extractRecentTurns,
+  extractLatestUserMessage,
 } from "./conversation.js";
 
 const CURRENT_OPENCLAW_METADATA = `[Wed 2026-09-09 23:19 GMT+8] Conversation info: ⟦openclaw:ctx⟧
@@ -14,6 +16,36 @@ const CURRENT_OPENCLAW_METADATA = `[Wed 2026-09-09 23:19 GMT+8] Conversation inf
 \`\`\``;
 
 describe("sanitizeConversationText", () => {
+  it.each(["", "[Sat 2026-12-05 14:00 GMT+8] "])(
+    "excludes an ephemeral turn context from conversation extraction (%s)",
+    (prefix) => {
+      const block =
+        '<openclaw_turn_context version="1">\n<hindsight_memory_plugin>memory</hindsight_memory_plugin>\n<skill_harness_plugin>skill</skill_harness_plugin>\n</openclaw_turn_context>';
+      const text = prefix + block;
+      const user = { role: "user", content: "actual request" };
+      const assistant = { role: "assistant", content: "reply" };
+      const synthetic = { role: "user", content: [{ type: "text", text }] };
+      expect(sanitizeConversationText(text)).toBe("");
+      expect(sanitizeConversationText(text + " actual request")).toBe(
+        "actual request",
+      );
+      expect(extractRecentTurns([user, synthetic, assistant])).toEqual([
+        { role: "user", text: user.content },
+        { role: "assistant", text: assistant.content },
+      ]);
+      expect(
+        extractRecentTurns([user, { role: "toolResult" }, synthetic], {
+          finalRepliesOnly: true,
+        }),
+      ).toEqual([]);
+      expect(extractLatestUserMessage([user, synthetic])).toBe(user.content);
+      expect(extractLatestUserMessage([user, synthetic], text)).toBe(
+        user.content,
+      );
+      expect(extractLatestUserMessage([synthetic], text)).toBe("");
+    },
+  );
+
   it("removes current OpenClaw metadata and timestamp from user-authored text", () => {
     expect(
       sanitizeConversationText(

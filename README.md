@@ -341,6 +341,8 @@ Relation expansion and scoring have no enable switch. The threshold supports liv
 
 ## Configuration reference
 
+For embedded runs, `routing.turnContextMode` selects where dynamic skill recommendations appear. The default `hook` mode keeps them in `before_prompt_build`. The `context-engine` mode contributes ephemeral context during assembly. The `auto` mode falls back to the prompt hook when the engine did not attempt routing. All modes keep static working-set guidance in the hook. External agent-harness admissions keep their existing hook routing.
+
 The full accepted schema is in [`openclaw.plugin.json`](openclaw.plugin.json). Common settings below live inside the plugin's `config` object. Host `agents.*.decisionModel` strings are configured outside that object:
 
 | Setting                                           | Default                                                           | Effect                                                                                                     |

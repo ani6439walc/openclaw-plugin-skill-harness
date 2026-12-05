@@ -128,6 +128,13 @@ import {
   PromptExecutions,
   type PromptRequestOwner,
 } from "./prompt-executions.js";
+import { sanitizePromptInput } from "../classification/conversation-turns.js";
+import {
+  getOrCreateTurnContextRegistry,
+  hashTurnPrompt,
+  type TurnContextRequest,
+  type TurnContextContribution,
+} from "./turn-context-registry.js";
 import { promptRoutingBudgetMs, withPromptDeadline } from "./prompt-budget.js";
 
 type TurnFinalizationPhase =
@@ -955,7 +962,9 @@ export function createHookHandlers(deps: HookDeps) {
   } {
     const latestUserMessage =
       typeof event.currentUserMessage === "string"
-        ? event.currentUserMessage.trim()
+        ? event.currentUserMessage.includes("<openclaw_turn_context")
+          ? sanitizePromptInput(event.currentUserMessage)
+          : event.currentUserMessage.trim()
         : extractLatestUserMessage(event.messages, event.prompt);
     const conversation = limitConversationTurns(
       extractRecentTurns(event.messages),
@@ -1390,7 +1399,11 @@ export function createHookHandlers(deps: HookDeps) {
           resolveStatusUpdateAgentId(ctx),
         );
         ctx.hookInvocation?.assertActive();
-        return toPromptBuildResult(undefined, staticContext);
+        return toPromptBuildResult(
+          undefined,
+          staticContext,
+          isEnabledForAgent(config(), resolveStatusUpdateAgentId(ctx)),
+        );
       }
       promptExecutions.assertActive();
       const admissionId =
@@ -1400,27 +1413,48 @@ export function createHookHandlers(deps: HookDeps) {
       const ownerSessionId =
         ctx.sessionId ??
         tracker.resolveCurrentSessionId?.({ sessionKey: ctx.sessionKey });
-      const legacyInput =
-        admissionId === undefined && !runId
-          ? buildConversationContext(
-              event,
-              ctx,
-              config(),
-            ).latestUserMessage.trim()
+      const claimPromptRequest = () => {
+        const legacyInput =
+          admissionId === undefined && !runId
+            ? buildConversationContext(
+                event,
+                ctx,
+                config(),
+              ).latestUserMessage.trim()
+            : undefined;
+        return ownerSessionId
+          ? promptExecutions.claimRequest(
+              {
+                agentId: resolveStatusUpdateAgentId(ctx),
+                sessionId: ownerSessionId,
+                admissionId,
+                runId,
+                legacyInput,
+              },
+              (agentId, sessionId, id) =>
+                tracker.getNativeTurnIdentity?.(sessionId, agentId, id),
+            )
           : undefined;
-      request = ownerSessionId
-        ? promptExecutions.claimRequest(
-            {
-              agentId: resolveStatusUpdateAgentId(ctx),
-              sessionId: ownerSessionId,
-              admissionId,
-              runId,
-              legacyInput,
-            },
-            (agentId, sessionId, id) =>
-              tracker.getNativeTurnIdentity?.(sessionId, agentId, id),
-          )
-        : undefined;
+      };
+      const modeAtEntry = config().routing.turnContextMode;
+      const engineAttempt = (sessionKey: string | undefined) =>
+        getOrCreateTurnContextRegistry().wasAttempted({
+          contributorId: "skill-harness",
+          runId,
+          sessionId: ownerSessionId,
+          sessionKey,
+          promptHash: hashTurnPrompt(event.currentUserMessage ?? event.prompt),
+        });
+      // Preserve synchronous admission order on the hook path. A static-only hook
+      // must not supersede an anonymous contributor when the host later supplies a run ID.
+      const initialAttempt =
+        admissionId === undefined && modeAtEntry !== "hook"
+          ? engineAttempt(ctx.sessionKey?.trim())
+          : undefined;
+      const deferClaim =
+        admissionId === undefined &&
+        (modeAtEntry === "context-engine" || Boolean(initialAttempt));
+      if (!deferClaim) request = claimPromptRequest();
       const nativeRequest =
         request?.admissionId !== undefined ? request : undefined;
       const replay =
@@ -1555,6 +1589,10 @@ export function createHookHandlers(deps: HookDeps) {
       staticContextEligible = true;
       refreshLiveConfigFromRuntime();
       const refreshedConfig = config();
+      intentContextEnabled = isEnabledForAgent(
+        refreshedConfig,
+        routing.effectiveAgentId,
+      );
       workingSetSkillsXml = await promptExecutions.track(
         resolveWorkingSetSkillsXml(routing.effectiveAgentId),
       );
@@ -1571,517 +1609,54 @@ export function createHookHandlers(deps: HookDeps) {
         if (nativeRequest.association || nativeRequest.preparation)
           await bindTrackedNativeAdmission();
         resolvedSessionKey = routing.resolvedSessionKey ?? resolvedSessionKey;
-        resolvedContext.sessionKey = resolvedSessionKey;
+      }
+      const mode = refreshedConfig.routing.turnContextMode;
+      if (admissionId === undefined && mode !== "hook") {
+        const attempted =
+          initialAttempt && ctx.sessionKey?.trim() === resolvedSessionKey
+            ? initialAttempt
+            : (engineAttempt(resolvedSessionKey) ?? initialAttempt);
+        if (!attempted && mode === "context-engine") {
+          logger.debug(
+            "context engine did not attempt skill routing; emitting static guidance only",
+          );
+        }
+        if (attempted || mode === "context-engine") {
+          return toPromptBuildResult(
+            undefined,
+            workingSetSkillsXml,
+            intentContextEnabled,
+          );
+        }
       }
       if (
-        admissionId !== undefined &&
-        (!request || replay || request.state === "finalized")
+        !intentContextEnabled ||
+        (admissionId !== undefined &&
+          (!request || replay || request.state === "finalized"))
       ) {
-        return toPromptBuildResult(undefined, workingSetSkillsXml);
+        return toPromptBuildResult(
+          undefined,
+          workingSetSkillsXml,
+          intentContextEnabled,
+        );
       }
-      intentContextEnabled = isEnabledForAgent(
-        refreshedConfig,
-        routing.effectiveAgentId,
-      );
-
-      if (!intentContextEnabled) {
-        return toPromptBuildResult(undefined, workingSetSkillsXml, false);
-      }
-      if (!isPromptBuildChatAllowed(resolvedContext, resolvedSessionKey)) {
-        return toPromptBuildResult(undefined, workingSetSkillsXml);
-      }
-      if (shouldSkipIntentAnalysis(resolvedContext)) {
-        return toPromptBuildResult(undefined, workingSetSkillsXml);
-      }
-      if (!isEligibleInteractiveSession(resolvedContext)) {
-        return toPromptBuildResult(undefined, workingSetSkillsXml);
+      if (deferClaim) {
+        request = claimPromptRequest();
+        routing.request = request;
       }
 
-      const { latestUserMessage, conversation } = buildConversationContext(
+      const dynamicContext = await prepareDynamicRouting({
         event,
         ctx,
-        refreshedConfig,
-      );
-      ctx.hookInvocation?.assertActive();
-      const requestLength = latestUserMessage.trim().length;
-      if (requestLength === 0) {
-        return toPromptBuildResult(undefined, workingSetSkillsXml);
-      }
-      routing.association = await prepareTrackingTurn({
-        ctx,
         routing,
-        latestUserMessage,
-        recentTurns:
-          admissionId === undefined
-            ? extractRecentTurns(event.messages, { finalRepliesOnly: true })
-            : undefined,
+        refreshedConfig,
+        assertRequestActive,
       });
-      assertRequestActive(true);
-      if (!routing.association) {
-        return toPromptBuildResult(undefined, workingSetSkillsXml);
-      }
-
-      ctx.hookInvocation?.assertActive();
-      if (
-        tracker.getCurrentState(routing.association.sessionId)?.turnKey !==
-        routing.association.turnKey
-      ) {
-        throw new Error("Skill Harness prompt turn superseded");
-      }
-      if (request) request.association = routing.association;
-      promptExecutions.observe(routing.association);
-
-      const routingConfig = refreshedConfig.routing;
-      const { decision, minTriggerChars } = routingConfig;
-      if (routingConfig.skills.search.limit === 0) {
-        return toPromptBuildResult(undefined, workingSetSkillsXml);
-      }
-      if (
-        requestLength < (decision.enabled ? decision.minChars : minTriggerChars)
-      ) {
-        const reason = decision.enabled
-          ? "below_min_chars"
-          : "below_min_trigger_chars";
-        emitPipelineEvent(
-          ctx,
-          routing.resolvedSessionKey,
-          "pipeline",
-          "skipped",
-          {
-            reason,
-            decisionReason: reason,
-            durationMs: 0,
-          },
-        );
-        return toPromptBuildResult(undefined, workingSetSkillsXml);
-      }
-
-      logger.debug(
-        `before_prompt_build hook triggered ${JSON.stringify({
-          hasSessionId: Boolean(ctx.sessionId),
-          hasSessionKey: Boolean(ctx.sessionKey),
-          hasRunId: Boolean(ctx.runId),
-          hasModelProviderId: Boolean(ctx.modelProviderId),
-          hasModelId: Boolean(ctx.modelId),
-        })}`,
+      return toPromptBuildResult(
+        dynamicContext,
+        workingSetSkillsXml,
+        intentContextEnabled,
       );
-
-      const runDynamic =
-        request?.admissionId !== undefined
-          ? promptExecutions.runRequest.bind(promptExecutions, request)
-          : promptExecutions.run.bind(promptExecutions);
-      const association = routing.association;
-      const assertTurnCurrent = () => {
-        assertRequestActive();
-        if (
-          tracker.getCurrentState(association.sessionId)?.turnKey !==
-          association.turnKey
-        ) {
-          throw new Error("Skill Harness prompt turn superseded");
-        }
-      };
-      const dynamicContext = await runDynamic(
-        association,
-        async (turnSignal) => {
-          if (decision.enabled) {
-            turnSignal.throwIfAborted();
-            assertTurnCurrent();
-            const startedAt = Date.now();
-            emitPipelineEvent(
-              ctx,
-              routing.resolvedSessionKey,
-              "decision",
-              "started",
-            );
-            const gateResult = await evaluateRoutingDecisionGate({
-              api,
-              config: refreshedConfig,
-              agentId: routing.effectiveAgentId,
-              latestUserMessage,
-              conversation,
-              signal: turnSignal,
-              assertCurrent: assertTurnCurrent,
-              trackEvaluation: (evaluation) => {
-                promptExecutions.track(evaluation);
-              },
-            });
-            turnSignal.throwIfAborted();
-            assertTurnCurrent();
-            const durationMs = Math.max(0, Date.now() - startedAt);
-            if (gateResult.status === "ok") {
-              const { probability } = gateResult;
-              const { threshold } = decision;
-              if (probability < threshold) {
-                logger.debug(
-                  `routing Decision gate skipped probability=${probability} threshold=${threshold} durationMs=${durationMs}`,
-                );
-                emitPipelineEvent(
-                  ctx,
-                  routing.resolvedSessionKey,
-                  "pipeline",
-                  "skipped",
-                  {
-                    decision: "skip",
-                    reason: "below_threshold",
-                    decisionReason: "below_threshold",
-                    probability,
-                    threshold,
-                    durationMs,
-                  },
-                );
-                return undefined;
-              }
-              emitPipelineEvent(
-                ctx,
-                routing.resolvedSessionKey,
-                "decision",
-                "completed",
-                {
-                  decision: "allow",
-                  probability,
-                  threshold,
-                  durationMs,
-                },
-              );
-            } else {
-              const metadata = {
-                decision: "fallback" as const,
-                decisionReason: gateResult.reason,
-                durationMs,
-              };
-              if (requestLength < minTriggerChars) {
-                emitPipelineEvent(
-                  ctx,
-                  routing.resolvedSessionKey,
-                  "pipeline",
-                  "skipped",
-                  {
-                    ...metadata,
-                    reason: "below_min_trigger_chars",
-                  },
-                );
-                return undefined;
-              }
-              emitPipelineEvent(
-                ctx,
-                routing.resolvedSessionKey,
-                "decision",
-                "completed",
-                {
-                  ...metadata,
-                  reason: gateResult.reason,
-                },
-              );
-            }
-          }
-          return runPromptBuildPipeline(
-            ctx,
-            routing.resolvedSessionKey,
-            promptRoutingBudgetMs(routingConfig, "pipeline"),
-            async (ctx, assertDeadlineActive, pipelineSignal) => {
-              const assertActive = () => {
-                assertDeadlineActive();
-                assertTurnCurrent();
-              };
-              ctx = { ...ctx, hookInvocation: { assertActive } };
-              assertActive();
-              const skillDiscoveryResult = await discoverSkillCandidates({
-                ctx,
-                routing,
-                refreshedConfig,
-                latestUserMessage,
-                conversation,
-              });
-
-              assertActive();
-              const originalIdentities = new Set<string>();
-              const unionPool = fuseNameAndQmdRrf({
-                visibleSkills: skillDiscoveryResult.visibleSkills,
-                nameCandidates: skillDiscoveryResult.nameCandidates,
-                qmdHits: skillDiscoveryResult.retrievalCandidates,
-                nameMatchWeight:
-                  refreshedConfig.skills.search.collectionWeights.nameMatch,
-              }).filter(({ skill }) => {
-                const identity = canonicalIdentity(skill.name);
-                if (originalIdentities.has(identity)) return false;
-                originalIdentities.add(identity);
-                return true;
-              });
-              const originalSkills = unionPool.map(({ skill }) => skill);
-
-              const graphResolver =
-                originalSkills.length > 0 && deps.dataRoot
-                  ? await createRelationGraphResolver(
-                      deps.dataRoot,
-                      skillDiscoveryResult.visibleSkills,
-                    )
-                  : undefined;
-              const relationGraph = graphResolver
-                ? await graphResolver.resolve(
-                    originalSkills.map((skill) => skill.name),
-                  )
-                : new Map();
-              const related = expandRelatedCandidates(
-                originalSkills,
-                skillDiscoveryResult.visibleSkills,
-                relationGraph,
-              );
-              const superset = buildSkillCandidateSuperset({
-                originals: unionPool,
-                expanded: related.candidateSkills,
-                expandedNames: related.added,
-                visibleSkills: skillDiscoveryResult.visibleSkills,
-              });
-              if (related.added.length > 0 && graphResolver) {
-                assertActive();
-                const expandedGraph = await graphResolver.resolve(
-                  related.added,
-                );
-                for (const [key, edges] of expandedGraph) {
-                  if (!relationGraph.has(key)) relationGraph.set(key, edges);
-                }
-              }
-              const relationEvidence = collectRelationEvidence(
-                superset.candidateSkills,
-                skillDiscoveryResult.visibleSkills,
-                relationGraph,
-              );
-              assertActive();
-
-              let relationDecisions: RelationDecision[] = [];
-              let confidence = 0;
-              let matchedSkills: readonly AvailableSkill[] = [];
-              let selectedSkills: string[] = [];
-              let rerankStatus:
-                "completed" | "skipped" | "unavailable" | "error" = "skipped";
-              let rerankError: string | undefined;
-              const rerankStartedAtMs = Date.now();
-              const candidateByIdentity = new Map(
-                superset.candidateSkills.map((skill) => [
-                  canonicalIdentity(skill.name),
-                  skill,
-                ]),
-              );
-
-              if (superset.candidateSkills.length > 0) {
-                try {
-                  const llmResult = await withPromptDeadline(
-                    refreshedConfig.routing.timeoutMs,
-                    assertActive,
-                    async (assertSelectorActive, signal) =>
-                      promptExecutions.track(
-                        effectiveRoutingSelector({
-                          api,
-                          config: refreshedConfig,
-                          agentId: routing.effectiveAgentId,
-                          sessionKey: routing.resolvedSessionKey,
-                          sessionId: ctx.sessionId,
-                          conversation,
-                          latest: latestUserMessage,
-                          messageProvider: ctx.messageProvider,
-                          channelId: ctx.channelId,
-                          candidateSkills: superset.candidateSkills,
-                          candidateSources: superset.candidateSources,
-                          relatedEvidence: related.evidence,
-                          relationEvidence,
-                          dataRoot: deps.dataRoot,
-                          signal,
-                          assertActive: assertSelectorActive,
-                        }),
-                      ),
-                    pipelineSignal,
-                  );
-                  assertActive();
-
-                  if (llmResult) {
-                    rerankStatus = "completed";
-                    relationDecisions = llmResult.relationDecisions ?? [];
-                    confidence = llmResult.confidence;
-                    selectedSkills = [...llmResult.skills];
-
-                    matchedSkills = [
-                      ...new Set(llmResult.skills.map(canonicalIdentity)),
-                    ]
-                      .flatMap((name) => {
-                        const skill = candidateByIdentity.get(name);
-                        return skill ? [skill] : [];
-                      })
-                      .slice(0, refreshedConfig.routing.skills.search.limit);
-                  } else {
-                    rerankStatus = "unavailable";
-                    rerankError = "Routing selection unavailable";
-                  }
-                } catch (error) {
-                  rerankStatus = "error";
-                  rerankError = "Routing selection failed";
-                  logger.warn(
-                    `routing selector execution failed ${JSON.stringify({
-                      reason: "selection-failed",
-                    })}`,
-                  );
-                }
-              }
-
-              assertActive();
-              const injectedCollections: Record<SkillCollectionKind, number> = {
-                meta: 0,
-                body: 0,
-                references: 0,
-              };
-              const injectedCandidates: InputSkillDiscovery["injectedSkills"] =
-                unionPool
-                  .filter(({ skill }) =>
-                    matchedSkills.some(
-                      (matched) => matched.name === skill.name,
-                    ),
-                  )
-                  .map((candidate) => {
-                    const attribution = skillDiscoveryAttribution(candidate);
-                    for (const col of attribution.collections ?? []) {
-                      injectedCollections[col] += 1;
-                    }
-                    return attribution;
-                  });
-
-              const finalSkillNames = new Set(
-                matchedSkills.map((skill) => canonicalIdentity(skill.name)),
-              );
-              relationDecisions = relationDecisions.map((decision) => ({
-                ...decision,
-                injected:
-                  decision.score >=
-                    refreshedConfig.routing.skills.rerank
-                      .relatedRelevanceThreshold &&
-                  finalSkillNames.has(canonicalIdentity(decision.skill)),
-              }));
-              for (const skill of matchedSkills) {
-                const sources = superset.candidateSources[skill.name] ?? [];
-                const recorded = injectedCandidates.find(
-                  (candidate) => candidate.name === skill.name,
-                );
-                if (recorded) {
-                  recorded.sources = sources;
-                } else {
-                  injectedCandidates.push({
-                    name: skill.name,
-                    source: "related-declared",
-                    sources,
-                  });
-                }
-              }
-              const contributedBy: string[] = [];
-              if (
-                injectedCandidates.some(
-                  (candidate) =>
-                    candidate.sources?.includes("related-declared") ??
-                    candidate.source === "related-declared",
-                )
-              )
-                contributedBy.push("related-declared");
-              if (
-                skillDiscoveryResult.nameCandidates.some((candidate) =>
-                  finalSkillNames.has(canonicalIdentity(candidate.skillName)),
-                )
-              ) {
-                contributedBy.push("name-match");
-              }
-              if (
-                skillDiscoveryResult.retrievalCandidates.some((candidate) =>
-                  finalSkillNames.has(canonicalIdentity(candidate.name)),
-                )
-              ) {
-                contributedBy.push("search");
-              }
-
-              const inputSkillDiscovery: InputSkillDiscovery = {
-                nameCandidates: skillDiscoveryResult.nameCandidates.length,
-                retrievalAttempted: Boolean(qmdSkillIndex),
-                retrievalCandidates:
-                  skillDiscoveryResult.retrievalCandidates.length,
-                retrievalSemanticScores:
-                  skillDiscoveryResult.retrievalSemanticScores,
-                candidateCount: superset.candidateSkills.length,
-                ...(related.added.length
-                  ? { relatedCandidates: related.added }
-                  : {}),
-                ...(relationDecisions.length ? { relationDecisions } : {}),
-                injectedSkills: injectedCandidates,
-                retrievalCollections: skillDiscoveryResult.retrievalCollections,
-                injectedCollections,
-                ...(skillDiscoveryResult.fallbackReason
-                  ? { fallbackReason: skillDiscoveryResult.fallbackReason }
-                  : {}),
-                durationMs: Math.max(
-                  0,
-                  Date.now() - skillDiscoveryResult.startedAtMs,
-                ),
-              };
-
-              const preservePersistedSelection =
-                request?.admissionId !== undefined &&
-                rerankStatus !== "completed" &&
-                Boolean(
-                  tracker.getCurrentState(association.sessionId)?.matchedSkills
-                    ?.length,
-                );
-              if (!preservePersistedSelection) {
-                await recordPromptBuildSession({
-                  assertActive,
-                  association,
-                  latestUserMessage,
-                  matchedSkills,
-                  inputSkillDiscovery,
-                  confidence,
-                });
-              }
-              assertActive();
-
-              emitPipelineEvent(
-                ctx,
-                routing.resolvedSessionKey,
-                "rerank",
-                "completed",
-                {
-                  status: rerankStatus,
-                  result: matchedSkills.map((skill) => skill.name),
-                  reason: contributedBy,
-                  ...(rerankStatus === "completed" ? { confidence } : {}),
-                  ...(rerankError ? { error: rerankError } : {}),
-                  selectedSkills,
-                  candidateCount: superset.candidateSkills.length,
-                  relatedCandidates: related.added,
-                  ...(relationDecisions.length ? { relationDecisions } : {}),
-                  injectedCount: matchedSkills.length,
-                  injectedSkills: matchedSkills.map((s) => s.name),
-                  durationMs: Math.max(0, Date.now() - rerankStartedAtMs),
-                },
-              );
-
-              if (matchedSkills.length === 0) {
-                return undefined;
-              }
-              return buildRoutingContext({
-                matchedSkills,
-                relationDecisions,
-                relationRelevanceThreshold:
-                  refreshedConfig.routing.skills.rerank
-                    .relatedRelevanceThreshold,
-              });
-            },
-            turnSignal,
-          );
-        },
-      );
-      assertRequestActive();
-      ctx.hookInvocation?.assertActive();
-      promptExecutions.assertActive();
-      if (
-        tracker.getCurrentState(routing.association.sessionId)?.turnKey !==
-        routing.association.turnKey
-      ) {
-        throw new Error("Skill Harness prompt turn superseded");
-      }
-      return toPromptBuildResult(dynamicContext, workingSetSkillsXml);
     } catch (err) {
       logger.warn(
         `before_prompt_build hook error ${JSON.stringify({
@@ -2114,6 +1689,601 @@ export function createHookHandlers(deps: HookDeps) {
       }
       if (request) promptExecutions.releaseRequest(request);
     }
+  }
+
+  async function prepareDynamicRouting({
+    event,
+    ctx,
+    routing,
+    refreshedConfig,
+    assertRequestActive,
+    contributorSignal,
+  }: {
+    event: PluginHookBeforePromptBuildEvent;
+    ctx: PluginHookAgentContext;
+    routing: PromptBuildIdentity;
+    refreshedConfig: ResolvedSkillHarnessPluginConfig;
+    assertRequestActive: (allowFinalized?: boolean) => void;
+    contributorSignal?: AbortSignal;
+  }): Promise<string | undefined> {
+    const { request, resolvedSessionKey } = routing;
+    const admissionId = event.currentUserMessageId;
+    const resolvedContext = { ...ctx, sessionKey: resolvedSessionKey };
+    if (!isPromptBuildChatAllowed(resolvedContext, resolvedSessionKey)) {
+      return undefined;
+    }
+    if (shouldSkipIntentAnalysis(resolvedContext)) {
+      return undefined;
+    }
+    if (!isEligibleInteractiveSession(resolvedContext)) {
+      return undefined;
+    }
+
+    const { latestUserMessage, conversation } = buildConversationContext(
+      event,
+      ctx,
+      refreshedConfig,
+    );
+    ctx.hookInvocation?.assertActive();
+    const requestLength = latestUserMessage.trim().length;
+    if (requestLength === 0) {
+      return undefined;
+    }
+    routing.association = await prepareTrackingTurn({
+      ctx,
+      routing,
+      latestUserMessage,
+      recentTurns:
+        admissionId === undefined
+          ? extractRecentTurns(event.messages, { finalRepliesOnly: true })
+          : undefined,
+    });
+    assertRequestActive(true);
+    if (!routing.association) {
+      return undefined;
+    }
+
+    ctx.hookInvocation?.assertActive();
+    if (
+      tracker.getCurrentState(routing.association.sessionId)?.turnKey !==
+      routing.association.turnKey
+    ) {
+      throw new Error("Skill Harness prompt turn superseded");
+    }
+    if (request) request.association = routing.association;
+    promptExecutions.observe(routing.association);
+
+    const routingConfig = refreshedConfig.routing;
+    const { decision, minTriggerChars } = routingConfig;
+    if (routingConfig.skills.search.limit === 0) {
+      return undefined;
+    }
+    if (
+      requestLength < (decision.enabled ? decision.minChars : minTriggerChars)
+    ) {
+      const reason = decision.enabled
+        ? "below_min_chars"
+        : "below_min_trigger_chars";
+      emitPipelineEvent(
+        ctx,
+        routing.resolvedSessionKey,
+        "pipeline",
+        "skipped",
+        {
+          reason,
+          decisionReason: reason,
+          durationMs: 0,
+        },
+      );
+      return undefined;
+    }
+
+    logger.debug(
+      `${contributorSignal ? "context engine contributor" : "before_prompt_build hook"} triggered ${JSON.stringify(
+        {
+          hasSessionId: Boolean(ctx.sessionId),
+          hasSessionKey: Boolean(ctx.sessionKey),
+          hasRunId: Boolean(ctx.runId),
+          hasModelProviderId: Boolean(ctx.modelProviderId),
+          hasModelId: Boolean(ctx.modelId),
+        },
+      )}`,
+    );
+
+    const runDynamic =
+      request?.admissionId !== undefined
+        ? promptExecutions.runRequest.bind(promptExecutions, request)
+        : promptExecutions.run.bind(promptExecutions);
+    const association = routing.association;
+    const assertTurnCurrent = () => {
+      assertRequestActive();
+      if (
+        tracker.getCurrentState(association.sessionId)?.turnKey !==
+        association.turnKey
+      ) {
+        throw new Error("Skill Harness prompt turn superseded");
+      }
+    };
+    const dynamicContext = await runDynamic(
+      association,
+      async (executionSignal) => {
+        const turnSignal = contributorSignal
+          ? AbortSignal.any([executionSignal, contributorSignal])
+          : executionSignal;
+        if (decision.enabled) {
+          turnSignal.throwIfAborted();
+          assertTurnCurrent();
+          const startedAt = Date.now();
+          emitPipelineEvent(
+            ctx,
+            routing.resolvedSessionKey,
+            "decision",
+            "started",
+          );
+          const gateResult = await evaluateRoutingDecisionGate({
+            api,
+            config: refreshedConfig,
+            agentId: routing.effectiveAgentId,
+            latestUserMessage,
+            conversation,
+            signal: turnSignal,
+            assertCurrent: assertTurnCurrent,
+            trackEvaluation: (evaluation) => {
+              promptExecutions.track(evaluation);
+            },
+          });
+          turnSignal.throwIfAborted();
+          assertTurnCurrent();
+          const durationMs = Math.max(0, Date.now() - startedAt);
+          if (gateResult.status === "ok") {
+            const { probability } = gateResult;
+            const { threshold } = decision;
+            if (probability < threshold) {
+              logger.debug(
+                `routing Decision gate skipped probability=${probability} threshold=${threshold} durationMs=${durationMs}`,
+              );
+              emitPipelineEvent(
+                ctx,
+                routing.resolvedSessionKey,
+                "pipeline",
+                "skipped",
+                {
+                  decision: "skip",
+                  reason: "below_threshold",
+                  decisionReason: "below_threshold",
+                  probability,
+                  threshold,
+                  durationMs,
+                },
+              );
+              return undefined;
+            }
+            emitPipelineEvent(
+              ctx,
+              routing.resolvedSessionKey,
+              "decision",
+              "completed",
+              {
+                decision: "allow",
+                probability,
+                threshold,
+                durationMs,
+              },
+            );
+          } else {
+            const metadata = {
+              decision: "fallback" as const,
+              decisionReason: gateResult.reason,
+              durationMs,
+            };
+            if (requestLength < minTriggerChars) {
+              emitPipelineEvent(
+                ctx,
+                routing.resolvedSessionKey,
+                "pipeline",
+                "skipped",
+                {
+                  ...metadata,
+                  reason: "below_min_trigger_chars",
+                },
+              );
+              return undefined;
+            }
+            emitPipelineEvent(
+              ctx,
+              routing.resolvedSessionKey,
+              "decision",
+              "completed",
+              {
+                ...metadata,
+                reason: gateResult.reason,
+              },
+            );
+          }
+        }
+        return runPromptBuildPipeline(
+          ctx,
+          routing.resolvedSessionKey,
+          promptRoutingBudgetMs(routingConfig, "pipeline"),
+          async (ctx, assertDeadlineActive, pipelineSignal) => {
+            const assertActive = () => {
+              assertDeadlineActive();
+              assertTurnCurrent();
+            };
+            ctx = { ...ctx, hookInvocation: { assertActive } };
+            assertActive();
+            const skillDiscoveryResult = await discoverSkillCandidates({
+              ctx,
+              routing,
+              refreshedConfig,
+              latestUserMessage,
+              conversation,
+            });
+
+            assertActive();
+            const originalIdentities = new Set<string>();
+            const unionPool = fuseNameAndQmdRrf({
+              visibleSkills: skillDiscoveryResult.visibleSkills,
+              nameCandidates: skillDiscoveryResult.nameCandidates,
+              qmdHits: skillDiscoveryResult.retrievalCandidates,
+              nameMatchWeight:
+                refreshedConfig.skills.search.collectionWeights.nameMatch,
+            }).filter(({ skill }) => {
+              const identity = canonicalIdentity(skill.name);
+              if (originalIdentities.has(identity)) return false;
+              originalIdentities.add(identity);
+              return true;
+            });
+            const originalSkills = unionPool.map(({ skill }) => skill);
+
+            const graphResolver =
+              originalSkills.length > 0 && deps.dataRoot
+                ? await createRelationGraphResolver(
+                    deps.dataRoot,
+                    skillDiscoveryResult.visibleSkills,
+                  )
+                : undefined;
+            const relationGraph = graphResolver
+              ? await graphResolver.resolve(
+                  originalSkills.map((skill) => skill.name),
+                )
+              : new Map();
+            const related = expandRelatedCandidates(
+              originalSkills,
+              skillDiscoveryResult.visibleSkills,
+              relationGraph,
+            );
+            const superset = buildSkillCandidateSuperset({
+              originals: unionPool,
+              expanded: related.candidateSkills,
+              expandedNames: related.added,
+              visibleSkills: skillDiscoveryResult.visibleSkills,
+            });
+            if (related.added.length > 0 && graphResolver) {
+              assertActive();
+              const expandedGraph = await graphResolver.resolve(related.added);
+              for (const [key, edges] of expandedGraph) {
+                if (!relationGraph.has(key)) relationGraph.set(key, edges);
+              }
+            }
+            const relationEvidence = collectRelationEvidence(
+              superset.candidateSkills,
+              skillDiscoveryResult.visibleSkills,
+              relationGraph,
+            );
+            assertActive();
+
+            let relationDecisions: RelationDecision[] = [];
+            let confidence = 0;
+            let matchedSkills: readonly AvailableSkill[] = [];
+            let selectedSkills: string[] = [];
+            let rerankStatus:
+              "completed" | "skipped" | "unavailable" | "error" = "skipped";
+            let rerankError: string | undefined;
+            const rerankStartedAtMs = Date.now();
+            const candidateByIdentity = new Map(
+              superset.candidateSkills.map((skill) => [
+                canonicalIdentity(skill.name),
+                skill,
+              ]),
+            );
+
+            if (superset.candidateSkills.length > 0) {
+              try {
+                const llmResult = await withPromptDeadline(
+                  refreshedConfig.routing.timeoutMs,
+                  assertActive,
+                  async (assertSelectorActive, signal) =>
+                    promptExecutions.track(
+                      effectiveRoutingSelector({
+                        api,
+                        config: refreshedConfig,
+                        agentId: routing.effectiveAgentId,
+                        sessionKey: routing.resolvedSessionKey,
+                        sessionId: ctx.sessionId,
+                        conversation,
+                        latest: latestUserMessage,
+                        messageProvider: ctx.messageProvider,
+                        channelId: ctx.channelId,
+                        candidateSkills: superset.candidateSkills,
+                        candidateSources: superset.candidateSources,
+                        relatedEvidence: related.evidence,
+                        relationEvidence,
+                        dataRoot: deps.dataRoot,
+                        signal,
+                        assertActive: assertSelectorActive,
+                      }),
+                    ),
+                  pipelineSignal,
+                );
+                assertActive();
+
+                if (llmResult) {
+                  rerankStatus = "completed";
+                  relationDecisions = llmResult.relationDecisions ?? [];
+                  confidence = llmResult.confidence;
+                  selectedSkills = [...llmResult.skills];
+
+                  matchedSkills = [
+                    ...new Set(llmResult.skills.map(canonicalIdentity)),
+                  ]
+                    .flatMap((name) => {
+                      const skill = candidateByIdentity.get(name);
+                      return skill ? [skill] : [];
+                    })
+                    .slice(0, refreshedConfig.routing.skills.search.limit);
+                } else {
+                  rerankStatus = "unavailable";
+                  rerankError = "Routing selection unavailable";
+                }
+              } catch (error) {
+                rerankStatus = "error";
+                rerankError = "Routing selection failed";
+                logger.warn(
+                  `routing selector execution failed ${JSON.stringify({
+                    reason: "selection-failed",
+                  })}`,
+                );
+              }
+            }
+
+            assertActive();
+            const injectedCollections: Record<SkillCollectionKind, number> = {
+              meta: 0,
+              body: 0,
+              references: 0,
+            };
+            const injectedCandidates: InputSkillDiscovery["injectedSkills"] =
+              unionPool
+                .filter(({ skill }) =>
+                  matchedSkills.some((matched) => matched.name === skill.name),
+                )
+                .map((candidate) => {
+                  const attribution = skillDiscoveryAttribution(candidate);
+                  for (const col of attribution.collections ?? []) {
+                    injectedCollections[col] += 1;
+                  }
+                  return attribution;
+                });
+
+            const finalSkillNames = new Set(
+              matchedSkills.map((skill) => canonicalIdentity(skill.name)),
+            );
+            relationDecisions = relationDecisions.map((decision) => ({
+              ...decision,
+              injected:
+                decision.score >=
+                  refreshedConfig.routing.skills.rerank
+                    .relatedRelevanceThreshold &&
+                finalSkillNames.has(canonicalIdentity(decision.skill)),
+            }));
+            for (const skill of matchedSkills) {
+              const sources = superset.candidateSources[skill.name] ?? [];
+              const recorded = injectedCandidates.find(
+                (candidate) => candidate.name === skill.name,
+              );
+              if (recorded) {
+                recorded.sources = sources;
+              } else {
+                injectedCandidates.push({
+                  name: skill.name,
+                  source: "related-declared",
+                  sources,
+                });
+              }
+            }
+            const contributedBy: string[] = [];
+            if (
+              injectedCandidates.some(
+                (candidate) =>
+                  candidate.sources?.includes("related-declared") ??
+                  candidate.source === "related-declared",
+              )
+            )
+              contributedBy.push("related-declared");
+            if (
+              skillDiscoveryResult.nameCandidates.some((candidate) =>
+                finalSkillNames.has(canonicalIdentity(candidate.skillName)),
+              )
+            ) {
+              contributedBy.push("name-match");
+            }
+            if (
+              skillDiscoveryResult.retrievalCandidates.some((candidate) =>
+                finalSkillNames.has(canonicalIdentity(candidate.name)),
+              )
+            ) {
+              contributedBy.push("search");
+            }
+
+            const inputSkillDiscovery: InputSkillDiscovery = {
+              nameCandidates: skillDiscoveryResult.nameCandidates.length,
+              retrievalAttempted: Boolean(qmdSkillIndex),
+              retrievalCandidates:
+                skillDiscoveryResult.retrievalCandidates.length,
+              retrievalSemanticScores:
+                skillDiscoveryResult.retrievalSemanticScores,
+              candidateCount: superset.candidateSkills.length,
+              ...(related.added.length
+                ? { relatedCandidates: related.added }
+                : {}),
+              ...(relationDecisions.length ? { relationDecisions } : {}),
+              injectedSkills: injectedCandidates,
+              retrievalCollections: skillDiscoveryResult.retrievalCollections,
+              injectedCollections,
+              ...(skillDiscoveryResult.fallbackReason
+                ? { fallbackReason: skillDiscoveryResult.fallbackReason }
+                : {}),
+              durationMs: Math.max(
+                0,
+                Date.now() - skillDiscoveryResult.startedAtMs,
+              ),
+            };
+
+            const preservePersistedSelection =
+              request?.admissionId !== undefined &&
+              rerankStatus !== "completed" &&
+              Boolean(
+                tracker.getCurrentState(association.sessionId)?.matchedSkills
+                  ?.length,
+              );
+            if (!preservePersistedSelection) {
+              await recordPromptBuildSession({
+                assertActive,
+                association,
+                latestUserMessage,
+                matchedSkills,
+                inputSkillDiscovery,
+                confidence,
+              });
+            }
+            assertActive();
+
+            emitPipelineEvent(
+              ctx,
+              routing.resolvedSessionKey,
+              "rerank",
+              "completed",
+              {
+                status: rerankStatus,
+                result: matchedSkills.map((skill) => skill.name),
+                reason: contributedBy,
+                ...(rerankStatus === "completed" ? { confidence } : {}),
+                ...(rerankError ? { error: rerankError } : {}),
+                selectedSkills,
+                candidateCount: superset.candidateSkills.length,
+                relatedCandidates: related.added,
+                ...(relationDecisions.length ? { relationDecisions } : {}),
+                injectedCount: matchedSkills.length,
+                injectedSkills: matchedSkills.map((s) => s.name),
+                durationMs: Math.max(0, Date.now() - rerankStartedAtMs),
+              },
+            );
+
+            if (matchedSkills.length === 0) {
+              return undefined;
+            }
+            return buildRoutingContext({
+              matchedSkills,
+              relationDecisions,
+              relationRelevanceThreshold:
+                refreshedConfig.routing.skills.rerank.relatedRelevanceThreshold,
+            });
+          },
+          turnSignal,
+        );
+      },
+    );
+    assertRequestActive();
+    ctx.hookInvocation?.assertActive();
+    promptExecutions.assertActive();
+    if (
+      tracker.getCurrentState(routing.association.sessionId)?.turnKey !==
+      routing.association.turnKey
+    ) {
+      throw new Error("Skill Harness prompt turn superseded");
+    }
+    return dynamicContext;
+  }
+
+  async function prepareSkillRoutingTurnContext(
+    contributorRequest: TurnContextRequest,
+  ): Promise<TurnContextContribution | undefined> {
+    const { run, sessionId, prompt, messages, budgetMs, signal } =
+      contributorRequest;
+    signal.throwIfAborted();
+    promptExecutions.assertActive();
+    refreshLiveConfigFromRuntime();
+    const refreshedConfig = config();
+    if (refreshedConfig.routing.turnContextMode === "hook") return;
+    const invocationSeq = ++nextPromptInvocationSeq;
+    const ctx: PluginHookAgentContext = {
+      ...run,
+      sessionId,
+      sessionKey: contributorRequest.sessionKey ?? run?.sessionKey,
+      agentId: contributorRequest.agentId ?? run?.agentId,
+      workspaceDir: contributorRequest.workspaceDir ?? run?.workspaceDir,
+      modelId: contributorRequest.modelId,
+      modelProviderId: contributorRequest.modelProviderId,
+    };
+    const event = {
+      prompt,
+      currentUserMessage: sanitizePromptInput(prompt),
+      messages: [...messages],
+    };
+    const agentId = resolveStatusUpdateAgentId(ctx);
+    if (
+      !isEnabledForAgent(refreshedConfig, agentId) ||
+      shouldSkipIntentAnalysis(ctx) ||
+      isInternalUserTurn(event)
+    )
+      return;
+
+    async function prepare(
+      assertActive: () => void,
+      contributorSignal: AbortSignal,
+    ) {
+      const runId = normalizeTurnAssociationKey(ctx.runId);
+      const request = promptExecutions.claimRequest({
+        agentId,
+        sessionId,
+        runId,
+        legacyInput: runId ? undefined : event.currentUserMessage,
+      });
+      try {
+        const assertRequestActive = (allowFinalized = false) => {
+          assertActive();
+          if (request)
+            promptExecutions.assertRequestCurrent(request, allowFinalized);
+        };
+        const routing = await resolvePromptBuildIdentity(
+          ctx,
+          request,
+          false,
+          invocationSeq,
+        );
+        assertRequestActive();
+        const ephemeralContext = await prepareDynamicRouting({
+          event,
+          ctx: { ...ctx, hookInvocation: { assertActive } },
+          routing,
+          refreshedConfig,
+          assertRequestActive,
+          contributorSignal,
+        });
+        return ephemeralContext ? { ephemeralContext } : undefined;
+      } finally {
+        if (request) promptExecutions.releaseRequest(request);
+      }
+    }
+
+    return withPromptDeadline(
+      Math.min(budgetMs, promptRoutingBudgetMs(refreshedConfig.routing)),
+      () => promptExecutions.assertActive(),
+      (assertActive, signal) =>
+        promptExecutions.track(prepare(assertActive, signal)),
+      signal,
+    );
   }
 
   async function onAfterToolCall(
@@ -2793,6 +2963,7 @@ export function createHookHandlers(deps: HookDeps) {
   return {
     disposePromptWork: () => promptExecutions.dispose(),
     onBeforePromptBuild,
+    prepareSkillRoutingTurnContext,
     onBeforeToolCall,
     onAfterToolCall,
     onToolResultPersist,

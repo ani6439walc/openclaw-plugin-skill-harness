@@ -1,6 +1,8 @@
 import type { OpenClawConfig } from "../api.js";
 import { isRecord } from "./guards.js";
 
+export const TURN_CONTEXT_MODES = ["hook", "context-engine", "auto"] as const;
+
 /** Read only this plugin's block from an injected host snapshot. */
 export function readPluginConfig(
   snapshot: OpenClawConfig | undefined,

@@ -345,6 +345,12 @@
         "description": "Pre-turn dynamic routing thresholds and candidate selection.",
         "additionalProperties": false,
         "properties": {
+          "turnContextMode": {
+            "type": "string",
+            "enum": ["hook", "context-engine", "auto"],
+            "default": "hook",
+            "description": "Run embedded dynamic skill routing in the prompt hook, in the context engine, or in the hook only when the context engine did not attempt this turn."
+          },
           "minTriggerChars": {
             "type": "integer",
             "minimum": 1,
