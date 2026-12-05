@@ -17,6 +17,7 @@ import {
   extractConfiguredAgentIds,
   initializePluginDataRoot,
 } from "./plugin.js";
+import { getOrCreateTurnContextRegistry } from "./hooks/turn-context-registry.js";
 import { FileLock } from "./file-utils.js";
 import {
   readRelationSources,
@@ -169,6 +170,74 @@ describe("createPlugin", () => {
     };
     return api;
   }
+
+  it.each(["auto", "context-engine"])(
+    "registers %s only for full instances and disposes the owning generation",
+    async (turnContextMode) => {
+      const registry = getOrCreateTurnContextRegistry();
+      const current = () =>
+        registry.list().find((c) => c.id === "skill-harness");
+      const pluginConfig = { routing: { turnContextMode } };
+      const first = createApi({ pluginConfig });
+      createPlugin(first).register(first);
+      const old = current();
+      expect(old).toMatchObject({
+        priority: 20,
+        prepareTurnContext: expect.any(Function),
+      });
+      const second = createApi({ pluginConfig });
+      createPlugin(second).register(second);
+      const latest = current();
+      expect(latest).not.toBe(old);
+      const discovery = createApi({
+        pluginConfig,
+        registrationMode: "discovery",
+      });
+      createPlugin(discovery).register(discovery);
+      expect(current()).toBe(latest);
+      await [...disposers][0]();
+      expect(current()).toBe(latest);
+      await second.on.mock.calls.find(
+        ([name]) => name === "gateway_stop",
+      )![1]();
+      expect(current()).toBeUndefined();
+    },
+  );
+
+  it("synchronizes contributor registration on live configuration refresh", async () => {
+    const api = createApi();
+    let mode = "hook";
+    vi.spyOn(api.runtime.config, "current").mockImplementation(() => ({
+      plugins: {
+        entries: {
+          "skill-harness": { config: { routing: { turnContextMode: mode } } },
+        },
+      },
+    }));
+    createPlugin(api).register(api);
+    const refresh =
+      createHookHandlersSpy.mock.calls.at(-1)![0].refreshLiveConfigFromRuntime;
+    const current = () =>
+      getOrCreateTurnContextRegistry()
+        .list()
+        .find((c) => c.id === "skill-harness");
+    expect(current()).toBeUndefined();
+    mode = "auto";
+    refresh();
+    const active = current();
+    expect(active?.priority).toBe(20);
+    mode = "context-engine";
+    refresh();
+    expect(current()).toBe(active);
+    mode = "hook";
+    refresh();
+    expect(current()).toBeUndefined();
+    mode = "auto";
+    refresh();
+    await [...disposers][0]();
+    refresh();
+    expect(current()).toBeUndefined();
+  });
 
   it("registers hooks and tools without runtime access during CLI metadata registration", () => {
     const runtime = new Proxy(Object.create(null), {

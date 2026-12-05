@@ -34,8 +34,15 @@ function routingBlock(): RegExp {
   return /<skill_harness_plugin\b[^>]*>[\s\S]*?<\/skill_harness_plugin>\s*/gi;
 }
 
+function stripTurnContext(text: string): string {
+  return text.replace(
+    /<openclaw_turn_context\b[^>]*>[\s\S]*?<\/openclaw_turn_context>/gi,
+    " ",
+  );
+}
+
 export function sanitizeConversationText(text: string): string {
-  return text
+  return stripTurnContext(text)
     .replace(OPENCLAW_TIMESTAMP_ENVELOPE_PATTERN, " ")
     .split(ROUTING_ADVISORY_HEADER)
     .join(" ")
@@ -68,14 +75,14 @@ export function sanitizeConversationText(text: string): string {
 }
 
 export function sanitizePromptInput(text: string): string {
-  const input = text.trimStart();
+  const input = stripTurnContext(text).trimStart();
   const assembledContextIndex = input.startsWith(
     OPENCLAW_ASSEMBLED_CONTEXT_HEADER,
   )
     ? 0
     : input.search(EMBEDDED_OPENCLAW_ASSEMBLED_CONTEXT_PATTERN);
   if (assembledContextIndex === -1) {
-    return sanitizeConversationText(text);
+    return sanitizeConversationText(input);
   }
   const prompt = input.slice(assembledContextIndex);
 
@@ -128,6 +135,12 @@ function isHeartbeatMessage(role: string, text: string): boolean {
   return role === "user" && trimmed.toLowerCase().includes("heartbeat poll");
 }
 
+function isTurnContextMessage(text: string): boolean {
+  return (
+    text.includes("<openclaw_turn_context") && !sanitizeConversationText(text)
+  );
+}
+
 export function extractRecentTurns(
   messages: unknown[] | undefined,
   options?: { finalRepliesOnly?: boolean },
@@ -139,7 +152,9 @@ export function extractRecentTurns(
       if (
         !isConversationMessage(message) ||
         typeof message.role !== "string" ||
-        message.role === "system"
+        message.role === "system" ||
+        (message.role === "user" &&
+          isTurnContextMessage(extractTextContent(message.content)))
       )
         continue;
       if (isToolStep(message)) return [];
@@ -210,7 +225,9 @@ export function extractLatestUserMessage(
 
   if (
     latestUserMessage &&
-    (!prompt || promptRepresentsMessage(prompt, latestUserMessage))
+    (!prompt ||
+      isTurnContextMessage(prompt) ||
+      promptRepresentsMessage(prompt, latestUserMessage))
   ) {
     return latestUserMessage;
   }

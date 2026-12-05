@@ -1,3 +1,4 @@
+import { TURN_CONTEXT_MODES } from "./plugin-config.js";
 import path from "node:path";
 import { z } from "zod";
 import {
@@ -78,6 +79,7 @@ const DEFAULT_DECISION: ResolvedRoutingDecisionConfig = {
 };
 
 const DEFAULT_ROUTING: ResolvedRoutingConfig = {
+  turnContextMode: "hook",
   minTriggerChars: 5,
   decision: DEFAULT_DECISION,
   scope: DEFAULT_ROUTING_SCOPE,
@@ -304,6 +306,9 @@ const RoutingDecisionSchema = z
 
 const RoutingSchema = z
   .object({
+    turnContextMode: z
+      .enum(TURN_CONTEXT_MODES)
+      .default(DEFAULT_ROUTING.turnContextMode),
     minTriggerChars: z.number().int().min(1).catch(5),
     decision: RoutingDecisionSchema,
     scope: ScopeSchema.optional().default(DEFAULT_ROUTING_SCOPE),
