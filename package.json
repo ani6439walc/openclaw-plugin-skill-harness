@@ -61,6 +61,7 @@
     "@typesafe-ai/sdk": "0.7.0",
     "@wei840222/qmd": "2026.11.10",
     "gray-matter": "4.0.3",
+    "ignore": "7.0.14",
     "typebox": "1.4.3",
     "zod": "4.6.7"
   },

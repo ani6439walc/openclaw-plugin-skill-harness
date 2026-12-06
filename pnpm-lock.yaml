@@ -175,6 +175,9 @@ importers:
       gray-matter:
         specifier: 4.0.3
         version: 4.0.3
+      ignore:
+        specifier: 7.0.14
+        version: 7.0.14
       openclaw:
         specifier: 2026.12.2
         version: 2026.12.2(@opentelemetry/api@1.10.0)(google-auth-library@10.7.0)

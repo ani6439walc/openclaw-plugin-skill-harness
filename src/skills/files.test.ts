@@ -2,8 +2,8 @@ import fs from "node:fs";
 import { execFileSync } from "node:child_process";
 import os from "node:os";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
-import { readAvailableSkill } from "./files.js";
+import { describe, expect, it, vi } from "vitest";
+import { listLinkedSkillFiles, readAvailableSkill } from "./files.js";
 import type { OpenClawPluginApi } from "../../api.js";
 
 function createApi(stateDir: string, workspaceDir: string): OpenClawPluginApi {
@@ -219,6 +219,14 @@ describe("readAvailableSkill", () => {
         "references/.cache/content",
         "node_modules/pkg/file.js",
         "docs/node_modules/pkg/file.js",
+        "__pycache__/module.pyc",
+        "docs/venv/bin/tool",
+        "__MACOSX/file",
+        "docs/Thumbs.db",
+        "pkg.egg-info/PKG-INFO",
+        "pkg.dist-info/METADATA",
+        "module.pyc",
+        "module.pyo",
       ];
       for (const file of [...other, ...excluded]) {
         const target = path.join(root, file);
@@ -242,17 +250,23 @@ describe("readAvailableSkill", () => {
           other,
         },
       });
-      for (const filePath of other) {
+      for (const filePath of [
+        ...other,
+        "./SKILL-MECHANICS.md",
+        "docs/./guide.md",
+      ]) {
+        const expectedFile = path.posix.normalize(filePath);
         expect(await readAvailableSkill({ ...params, filePath })).toMatchObject(
           {
             success: true,
-            file: filePath,
-            content: filePath,
+            file: expectedFile,
+            content: expectedFile,
           },
         );
       }
       for (const filePath of [
         ...excluded,
+        "./.env",
         "hidden-alias",
         "packages/pkg/file.js",
         "",
@@ -269,6 +283,14 @@ describe("readAvailableSkill", () => {
           available_files: { other },
         });
       }
+      for (const filePath of [".", "./"]) {
+        expect(await readAvailableSkill({ ...params, filePath })).toMatchObject(
+          {
+            success: false,
+            error: "file_path must name a file inside the skill directory",
+          },
+        );
+      }
       for (const filePath of ["SKILL.md", "./SKILL.md"]) {
         expect(await readAvailableSkill({ ...params, filePath })).toMatchObject(
           {
@@ -281,6 +303,93 @@ describe("readAvailableSkill", () => {
         await readAvailableSkill({ ...params, name: "missing" }),
       ).toMatchObject({ success: false });
     } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+  it("applies scoped gitignore rules to listings, reads, and link targets", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "skill-ignore-"));
+    const workspaceDir = path.join(tmp, "workspace");
+    const root = path.join(workspaceDir, "skills", "writer");
+    const readdir = vi.spyOn(fs.promises, "readdir");
+    try {
+      writeSkill(workspaceDir);
+      const visible = [
+        "important.md",
+        "docs/important.md",
+        "docs/release.tmp",
+        "docs/deep/guide.md",
+        "docs/deep/root-only",
+        "docs/output",
+        "docs/reopened/keep",
+        "build/bundle.js",
+      ];
+      const ignored = [
+        "notes.md",
+        "root-only",
+        "dist/bundle.js",
+        "docs/draft.md",
+        "docs/deep/draft.md",
+        "docs/deep/trace1.log",
+        "docs/deep/sub/trace9.log",
+        "docs/local-only",
+        "docs/deep/deep-only",
+        "docs/deep/cache/content",
+      ];
+      for (const file of [...visible, ...ignored]) {
+        const target = path.join(root, file);
+        fs.mkdirSync(path.dirname(target), { recursive: true });
+        fs.writeFileSync(target, file);
+      }
+      fs.writeFileSync(
+        path.join(root, ".gitignore"),
+        "# root rules\n\n*.md\n!important.md\n*.tmp\n/root-only\ndist/\noutput/\ndocs/reopened/\nblocked-alias\n",
+      );
+      fs.writeFileSync(
+        path.join(root, "docs/.gitignore"),
+        "!release.tmp\n/local-only\n!reopened/\n",
+      );
+      fs.writeFileSync(
+        path.join(root, "docs/deep/.gitignore"),
+        "!guide.md\n/deep-only\n**/trace?.log\ncache/\n",
+      );
+      fs.symlinkSync("docs/deep/deep-only", path.join(root, "target-alias"));
+      fs.symlinkSync("docs/deep/guide.md", path.join(root, "blocked-alias"));
+      fs.symlinkSync("dist", path.join(root, "dist-alias"));
+      fs.symlinkSync("docs/deep/guide.md", path.join(root, "visible-alias"));
+      const params = {
+        api: createApi(path.join(tmp, "state"), workspaceDir),
+        agentId: "main",
+        name: "writer",
+        homeDir: path.join(tmp, "home"),
+      };
+      const listing = await listLinkedSkillFiles(root);
+      expect(listing?.other?.toSorted()).toEqual(
+        [...visible, "visible-alias"].toSorted(),
+      );
+      const directoriesRead = readdir.mock.calls.map(([dir]) => dir);
+      for (const directory of ["dist", "docs/deep/cache"]) {
+        expect(directoriesRead).not.toContain(path.join(root, directory));
+      }
+      for (const filePath of [...visible, "visible-alias"]) {
+        expect(
+          await readAvailableSkill({ ...params, filePath }),
+          filePath,
+        ).toMatchObject({ success: true, file: filePath });
+      }
+      for (const filePath of [
+        ...ignored,
+        "target-alias",
+        "blocked-alias",
+        "dist-alias/bundle.js",
+        "docs/deep/.gitignore",
+      ]) {
+        expect(
+          await readAvailableSkill({ ...params, filePath }),
+          filePath,
+        ).toMatchObject({ success: false });
+      }
+    } finally {
+      readdir.mockRestore();
       fs.rmSync(tmp, { recursive: true, force: true });
     }
   });

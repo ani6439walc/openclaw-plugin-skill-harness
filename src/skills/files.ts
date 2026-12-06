@@ -1,6 +1,10 @@
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { listConfinedFiles, resolveConfinedFile } from "./paths.js";
+import {
+  createSupportPathFilter,
+  isSupportFileSegment,
+} from "./support-files.js";
 import { findAvailableSkill, listAvailableSkills } from "./indexer.js";
 import { relatedSkillsBySkillName } from "./related.js";
 import type {
@@ -18,10 +22,6 @@ const SUPPORT_DIRECTORIES = [
   "examples",
 ] as const;
 
-function isSupportFileSegment(name: string): boolean {
-  return !name.startsWith(".") && name !== "node_modules";
-}
-
 export async function listLinkedSkillFiles(
   skillDir: string,
 ): Promise<LinkedSkillFiles | undefined> {
@@ -30,6 +30,7 @@ export async function listLinkedSkillFiles(
     skillDir,
     skillDir,
     isSupportFileSegment,
+    await createSupportPathFilter(skillDir),
   )) {
     const relative = path.relative(skillDir, file).split(path.sep).join("/");
     if (relative === "SKILL.md") continue;
@@ -61,13 +62,19 @@ function validateSupportPath(
   }
   const resolvedPath = path.resolve(skillDir, trimmed);
   const normalizedFilePath = path.relative(skillDir, resolvedPath);
+  if (!normalizedFilePath) {
+    return {
+      success: false,
+      error: "file_path must name a file inside the skill directory",
+    };
+  }
   if (normalizedFilePath === "SKILL.md") {
     return { success: false, error: "Omit file_path to read SKILL.md" };
   }
-  if (!segments.every(isSupportFileSegment)) {
+  if (!normalizedFilePath.split(path.sep).every(isSupportFileSegment)) {
     return {
       success: false,
-      error: "file_path cannot contain dot-prefixed segments or node_modules",
+      error: "file_path contains an excluded file or directory name",
     };
   }
   return {
@@ -144,9 +151,13 @@ export async function readAvailableSkill(
       validation.resolvedPath,
       isSupportFileSegment,
     );
-    if (!resolved)
+    const includePath = await createSupportPathFilter(skillDir);
+    if (
+      !resolved ||
+      !(await includePath(validation.resolvedPath, resolved, false))
+    )
       throw new Error(
-        "Support file must be a regular file within the skill directory",
+        "Support file must be a visible regular file within the skill directory",
       );
     return {
       success: true,

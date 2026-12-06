@@ -408,7 +408,7 @@ export function registerSkillTools(
             file_path: Type.Optional(
               Type.String({
                 description:
-                  "Relative companion file path, such as SKILL-MECHANICS.md or docs/guide.md. Omit to read SKILL.md. Dot-prefixed segments and node_modules are excluded.",
+                  "Relative companion file path, such as SKILL-MECHANICS.md or docs/guide.md. Omit to read SKILL.md. Use linked_files for paths visible under the skill’s .gitignore rules and built-in exclusions.",
               }),
             ),
           }),
