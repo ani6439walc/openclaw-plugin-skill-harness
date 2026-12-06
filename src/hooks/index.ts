@@ -297,14 +297,14 @@ function eventError(error: unknown): string {
 
 function toPromptBuildResult(
   prependContext?: string,
-  workingSetSkillsXml?: string,
+  workingSetContext?: string,
   includeRoutingContext = true,
 ): PluginHookBeforePromptBuildResult {
   const systemContext = includeRoutingContext
     ? `${SKILL_HARNESS_SYSTEM_CONTEXT}\n\n${SKILL_HARNESS_ROUTING_CONTEXT}`
     : SKILL_HARNESS_SYSTEM_CONTEXT;
-  const appendSystemContext = workingSetSkillsXml
-    ? `${systemContext}\n\n${workingSetSkillsXml}`
+  const appendSystemContext = workingSetContext
+    ? `${systemContext}\n\n${workingSetContext}`
     : systemContext;
   return {
     ...(prependContext ? { prependContext } : {}),
@@ -1206,7 +1206,7 @@ export function createHookHandlers(deps: HookDeps) {
     };
   }
 
-  async function resolveWorkingSetSkillsXml(
+  async function resolveWorkingSetContext(
     agentId: string,
   ): Promise<string | undefined> {
     try {
@@ -1302,18 +1302,15 @@ export function createHookHandlers(deps: HookDeps) {
         );
         return undefined;
       }
-      const workingSetSkillsXml = formatWorkingSetSkills(skills);
+      const workingSetContext = formatWorkingSetSkills(skills);
       logger.info(
         `working-set skills static context emitted ${JSON.stringify({
           workingSetSkillCount: skills.length,
-          staticHeader: workingSetSkillsXml.includes("### Working set skills"),
-          workingSetWrapper: workingSetSkillsXml.includes(
-            "<working_set_skills>",
-          ),
-          workingSetSkillTag: workingSetSkillsXml.includes("<skill "),
+          staticHeader: workingSetContext.includes("### Working set skills"),
+          workingSetList: workingSetContext.includes("\n- "),
         })}`,
       );
-      return workingSetSkillsXml;
+      return workingSetContext;
     } catch (error) {
       logger.warn(
         `failed to resolve working-set agent skills for prompt build ${JSON.stringify(
@@ -1378,7 +1375,7 @@ export function createHookHandlers(deps: HookDeps) {
     const runId = normalizeTurnAssociationKey(ctx.runId);
     let resolvedSessionKey = ctx.sessionKey;
     let staticContextEligible = false;
-    let workingSetSkillsXml: string | undefined;
+    let workingSetContext: string | undefined;
     let intentContextEnabled = false;
     let request: PromptRequestOwner<string | undefined> | undefined;
     let pendingNative: PendingNativeRun | undefined;
@@ -1395,7 +1392,7 @@ export function createHookHandlers(deps: HookDeps) {
           (event.currentUserMessage === undefined && isInternalUserTurn(event))
         )
           return;
-        const staticContext = await resolveWorkingSetSkillsXml(
+        const staticContext = await resolveWorkingSetContext(
           resolveStatusUpdateAgentId(ctx),
         );
         ctx.hookInvocation?.assertActive();
@@ -1593,8 +1590,8 @@ export function createHookHandlers(deps: HookDeps) {
         refreshedConfig,
         routing.effectiveAgentId,
       );
-      workingSetSkillsXml = await promptExecutions.track(
-        resolveWorkingSetSkillsXml(routing.effectiveAgentId),
+      workingSetContext = await promptExecutions.track(
+        resolveWorkingSetContext(routing.effectiveAgentId),
       );
       assertRequestActive(true);
       if (nativeRequest) {
@@ -1624,7 +1621,7 @@ export function createHookHandlers(deps: HookDeps) {
         if (attempted || mode === "context-engine") {
           return toPromptBuildResult(
             undefined,
-            workingSetSkillsXml,
+            workingSetContext,
             intentContextEnabled,
           );
         }
@@ -1636,7 +1633,7 @@ export function createHookHandlers(deps: HookDeps) {
       ) {
         return toPromptBuildResult(
           undefined,
-          workingSetSkillsXml,
+          workingSetContext,
           intentContextEnabled,
         );
       }
@@ -1654,20 +1651,20 @@ export function createHookHandlers(deps: HookDeps) {
       });
       return toPromptBuildResult(
         dynamicContext,
-        workingSetSkillsXml,
+        workingSetContext,
         intentContextEnabled,
       );
     } catch (err) {
       logger.warn(
         `before_prompt_build hook error ${JSON.stringify({
           errorType: err instanceof Error ? "Error" : typeof err,
-          staticContextAvailable: Boolean(workingSetSkillsXml),
+          staticContextAvailable: Boolean(workingSetContext),
         })}`,
       );
       return staticContextEligible
         ? toPromptBuildResult(
             undefined,
-            workingSetSkillsXml,
+            workingSetContext,
             intentContextEnabled,
           )
         : undefined;

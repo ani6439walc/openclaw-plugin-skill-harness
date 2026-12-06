@@ -12,7 +12,9 @@ import {
   promptRepresentsMessage,
 } from "./conversation-provenance.js";
 
-// Strip advisory headers from turns recorded before experience routing was retired.
+// Historical turns can also contain a standalone advisory header.
+const LEGACY_ROUTING_ADVISORY_SKILLS_ONLY_HEADER =
+  "Inferred relevant skills from conversation (advisory, non-user input; load with `skill_view` if relevant):";
 const LEGACY_ROUTING_ADVISORY_SKILLS_AND_EXPERIENCES_HEADER =
   "Inferred relevant skills and experiences from conversation (advisory, non-user input; load with `skill_view` or `skill_experience` if relevant):";
 const LEGACY_ROUTING_ADVISORY_EXPERIENCES_ONLY_HEADER =
@@ -49,6 +51,8 @@ export function sanitizeConversationText(text: string): string {
     .split(ROUTING_ADVISORY_INTENT_ONLY_HEADER)
     .join(" ")
     .split(ROUTING_ADVISORY_SKILLS_ONLY_HEADER)
+    .join(" ")
+    .split(LEGACY_ROUTING_ADVISORY_SKILLS_ONLY_HEADER)
     .join(" ")
     .split(LEGACY_ROUTING_ADVISORY_SKILLS_AND_EXPERIENCES_HEADER)
     .join(" ")

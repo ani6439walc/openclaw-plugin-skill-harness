@@ -37,11 +37,7 @@ type IntentCatalogEntry = any;
 import { emitAgentEvent } from "openclaw/plugin-sdk/agent-harness-runtime";
 import { TurnAssociationRegistry } from "./turn-associations.js";
 import { ToolFallbackRegistry } from "./tool-fallback-registry.js";
-import {
-  ROUTING_ADVISORY_HEADER,
-  ROUTING_ADVISORY_INTENT_ONLY_HEADER,
-  ROUTING_ADVISORY_SKILLS_ONLY_HEADER,
-} from "../constants.js";
+import { ROUTING_ADVISORY_SKILLS_ONLY_HEADER } from "../constants.js";
 import type { IntentReviewLogWriter } from "../review/log-writer.js";
 
 vi.mock("openclaw/plugin-sdk/agent-harness-runtime", () => ({
@@ -2840,8 +2836,8 @@ describe("createHookHandlers internal turn guards", () => {
 
         expect(result?.prependContext).toBeUndefined();
         expect(systemContext).toContain(SKILL_HARNESS_SYSTEM_CONTEXT);
-        expect(systemContext).toContain("<working_set_skills>");
-        expect(systemContext).toContain('<skill name="static-scope">');
+        expect(systemContext).toContain("### Working set skills");
+        expect(systemContext).toContain("\n- static-scope:");
         expect(systemContext).toContain("Static scope workspace skill.");
         expect(refreshLiveConfigFromRuntime).toHaveBeenCalledOnce();
         expect(classifier).not.toHaveBeenCalled();
@@ -3432,8 +3428,8 @@ describe("createHookHandlers topic switch flow", () => {
       } as never;
       const result = await handlers.onBeforePromptBuild(fastEvent, ctx);
 
-      expect(result?.prependContext).toContain("<matched_skills>");
-      expect(result?.prependContext).toContain('<skill name="git-operations">');
+      expect(result?.prependContext).toContain("\n\n- ");
+      expect(result?.prependContext).toContain("\n- git-operations:");
       expect(result?.prependContext).not.toContain("<intent name=");
       expect(record).toHaveBeenCalledWith(
         "session-1",
@@ -3885,7 +3881,7 @@ describe("createHookHandlers topic switch flow", () => {
         expect(saved.inputSkillDiscovery.retrievalSemanticScores).toEqual([]);
         expect(saved.confidence).toBe(0.7);
         const serialized = JSON.stringify(result);
-        expect(serialized.includes("<relation ")).toBe(injected);
+        expect(serialized.includes("  - relation (")).toBe(injected);
         if (injected) expect(serialized).toContain("Original author guidance");
         if (liveUpdate) {
           for (const nextThreshold of [0.6, 0.9]) {
@@ -3902,7 +3898,7 @@ describe("createHookHandlers topic switch flow", () => {
             expect(
               saved.inputSkillDiscovery.relationDecisions[0].injected,
             ).toBe(expected);
-            expect(JSON.stringify(updated).includes("<relation ")).toBe(
+            expect(JSON.stringify(updated).includes("  - relation (")).toBe(
               expected,
             );
           }
@@ -4095,10 +4091,8 @@ describe("createHookHandlers topic switch flow", () => {
 
       expect(classifier).toHaveBeenCalledOnce();
       expect(result?.prependContext).toContain("<skill_harness_plugin");
-      expect(result?.prependContext).toContain("<matched_skills>");
-      expect(result?.prependContext).toContain(
-        '<skill name="domain-test-skill">',
-      );
+      expect(result?.prependContext).toContain("\n\n- ");
+      expect(result?.prependContext).toContain("\n- domain-test-skill:");
       expect(result?.prependContext).not.toContain("<intent");
       const skillEvent = emittedPipelineEvents(emitAgentEvent).find(
         (e) => e.data.phase === "rerank" && e.data.state === "completed",
@@ -4305,11 +4299,9 @@ describe("createHookHandlers topic switch flow", () => {
         expect.objectContaining({ limit: 20 }),
       );
       expect(classifier).toHaveBeenCalledOnce();
-      expect(result?.prependContext).toContain('<skill name="cap-skill-1">');
-      expect(result?.prependContext).toContain('<skill name="cap-skill-4">');
-      expect(result?.prependContext).not.toContain(
-        '<skill name="cap-skill-5">',
-      );
+      expect(result?.prependContext).toContain("\n- cap-skill-1:");
+      expect(result?.prependContext).toContain("\n- cap-skill-4:");
+      expect(result?.prependContext).not.toContain("\n- cap-skill-5:");
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
@@ -4351,10 +4343,10 @@ describe("createHookHandlers topic switch flow", () => {
       );
 
       expect(result?.prependContext).toContain(
-        "Inferred relevant skills from conversation (advisory, non-user input; load with `skill_view` if relevant):",
+        ROUTING_ADVISORY_SKILLS_ONLY_HEADER,
       );
       expect(result?.prependContext).toContain("<skill_harness_plugin>");
-      expect(result?.prependContext).toContain("<matched_skills>");
+      expect(result?.prependContext).toContain("\n\n- ");
       expect(result?.prependContext).not.toContain("<intent>");
       expect(result?.prependContext).not.toContain("<intent ");
       expect(result?.prependContext).not.toContain("<intent_matched_skills>");
@@ -4431,8 +4423,8 @@ describe("createHookHandlers topic switch flow", () => {
       const result = await handlers.onBeforePromptBuild(event, ctx);
 
       expect(classifier).toHaveBeenCalledOnce();
-      expect(result?.prependContext).toContain("<matched_skills>");
-      expect(result?.prependContext).toContain('<skill name="review">');
+      expect(result?.prependContext).toContain("\n\n- ");
+      expect(result?.prependContext).toContain("\n- review:");
       expect(result?.prependContext).not.toContain("<intent name=");
       expect(result?.prependContext).not.toContain("<intent_matched_skills>");
       expect(result?.prependContext).not.toContain("<input_matched_skills>");
@@ -4463,7 +4455,7 @@ describe("createHookHandlers topic switch flow", () => {
     });
     try {
       const result = await handlers.onBeforePromptBuild(event, ctx);
-      expect(result?.prependContext).toContain("<matched_skills>");
+      expect(result?.prependContext).toContain("\n\n- ");
       expect(result?.prependContext).not.toContain("<input_matched_skills>");
       const skillMatchEvent = emittedPipelineEvents(emitAgentEvent).find(
         (entry) =>
@@ -4798,10 +4790,8 @@ describe("createHookHandlers topic switch flow", () => {
         ctx,
       );
 
-      expect(result?.prependContext).toContain("<matched_skills>");
-      expect(result?.prependContext).toContain(
-        '<skill name="domain-test-skill">',
-      );
+      expect(result?.prependContext).toContain("\n\n- ");
+      expect(result?.prependContext).toContain("\n- domain-test-skill:");
       expect(result?.prependContext).toContain("Guide the domain workflow.");
       expect(result?.prependContext).not.toContain("<intent>");
     } finally {
@@ -4929,9 +4919,7 @@ Current user request: fresh clean request with clean-skill
         ctx,
       );
 
-      expect(result?.prependContext).toContain(
-        '<skill name="version-control">',
-      );
+      expect(result?.prependContext).toContain("\n- version-control:");
       expect(record).toHaveBeenCalledWith(
         "session-1",
         expect.objectContaining({
@@ -5048,12 +5036,10 @@ Current user request: fresh clean request with clean-skill
         ctx,
       );
 
-      expect(result?.prependContext).toContain("<matched_skills>");
-      expect(result?.prependContext).toContain(
-        '<skill name="workspace-skill">',
-      );
-      expect(result?.prependContext).toContain('<skill name="state-skill">');
-      expect(result?.prependContext).toContain('<skill name="bundled-skill">');
+      expect(result?.prependContext).toContain("\n\n- ");
+      expect(result?.prependContext).toContain("\n- workspace-skill:");
+      expect(result?.prependContext).toContain("\n- state-skill:");
+      expect(result?.prependContext).toContain("\n- bundled-skill:");
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
@@ -5244,10 +5230,8 @@ Current user request: fresh clean request with clean-skill
         } as never,
         ctx,
       );
-      expect(result1?.prependContext).toContain('<skill name="skill-turn1">');
-      expect(result1?.prependContext).not.toContain(
-        '<skill name="skill-turn2">',
-      );
+      expect(result1?.prependContext).toContain("\n- skill-turn1:");
+      expect(result1?.prependContext).not.toContain("\n- skill-turn2:");
 
       const result2 = await handlers.onBeforePromptBuild(
         {
@@ -5260,16 +5244,14 @@ Current user request: fresh clean request with clean-skill
         } as never,
         { ...ctx, runId: "run-2" },
       );
-      expect(result2?.prependContext).toContain('<skill name="skill-turn2">');
-      expect(result2?.prependContext).not.toContain(
-        '<skill name="skill-turn1">',
-      );
+      expect(result2?.prependContext).toContain("\n- skill-turn2:");
+      expect(result2?.prependContext).not.toContain("\n- skill-turn1:");
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
   });
 
-  it("appends full XML details of working-set skills into appendSystemContext on prompt build turns", async () => {
+  it("appends the working-set skill list into appendSystemContext on prompt build turns", async () => {
     const getWorkingSetSkills = vi.fn().mockResolvedValue(["skill-harness"]);
     const { handlers } = createTopicFlowHarness({
       historicalIntents: [],
@@ -5292,12 +5274,9 @@ Current user request: fresh clean request with clean-skill
     );
     expect(result?.appendSystemContext).toContain("### Working set skills");
     expect(result?.appendSystemContext).toContain(
-      "When relevant, load with `skill_view` before proceeding:",
+      "When relevant, load with skill_view before proceeding:",
     );
-    expect(result?.appendSystemContext).toContain("<working_set_skills>");
-    expect(result?.appendSystemContext).toContain(
-      '<skill name="skill-harness">',
-    );
+    expect(result?.appendSystemContext).toContain("\n- skill-harness:");
   });
 
   it("logs a count-only receipt when working-set static context is emitted", async () => {
@@ -5326,8 +5305,7 @@ Current user request: fresh clean request with clean-skill
         {
           workingSetSkillCount: 1,
           staticHeader: true,
-          workingSetWrapper: true,
-          workingSetSkillTag: true,
+          workingSetList: true,
         },
       ],
     ]);
@@ -5395,10 +5373,10 @@ Current user request: fresh clean request with clean-skill
     const systemContext = result?.appendSystemContext ?? "";
 
     expect(getWorkingSetSkills).toHaveBeenCalledWith("main");
-    expect(systemContext).toContain("<working_set_skills>");
-    expect(systemContext).toContain('<skill name="direct">');
+    expect(systemContext).toContain("### Working set skills");
+    expect(systemContext).toContain("\n- direct:");
     expect(systemContext).toContain("Direct workspace skill.");
-    expect(systemContext).toContain('<skill name="nested">');
+    expect(systemContext).toContain("\n- nested:");
     expect(systemContext).toContain("Nested workspace skill.");
   });
 
@@ -5439,7 +5417,7 @@ Current user request: fresh clean request with clean-skill
     const systemContext = result?.appendSystemContext ?? "";
 
     expect(systemContext).not.toContain("suppressed-workspace-skill");
-    expect(systemContext).not.toContain("<working_set_skills>");
+    expect(systemContext).not.toContain("### Working set skills");
   });
 
   it.each([
@@ -5496,7 +5474,7 @@ Current user request: fresh clean request with clean-skill
         expect(context.includes("Workshop wins.")).toBe(
           includeWorkshopSkills || explicit,
         );
-        expect((context.match(/<skill name="duplicate">/g) ?? []).length).toBe(
+        expect((context.match(/^- duplicate:/gm) ?? []).length).toBe(
           includeWorkshopSkills || explicit ? 1 : 0,
         );
       } finally {
@@ -5541,8 +5519,8 @@ Current user request: fresh clean request with clean-skill
     );
     const systemContext = result?.appendSystemContext ?? "";
 
-    expect(systemContext).toContain("<working_set_skills>");
-    expect(systemContext).toContain('<skill name="agent-workshop-skill">');
+    expect(systemContext).toContain("### Working set skills");
+    expect(systemContext).toContain("\n- agent-workshop-skill:");
     expect(systemContext).toContain("Workshop skill description.");
   });
 
@@ -5586,7 +5564,7 @@ Current user request: fresh clean request with clean-skill
     const systemContext = result?.appendSystemContext ?? "";
 
     expect(systemContext).not.toContain("suppressed-workshop-skill");
-    expect(systemContext).not.toContain("<working_set_skills>");
+    expect(systemContext).not.toContain("### Working set skills");
   });
 
   it("refreshes the live agent-first working set before static injection for agents excluded from dynamic routing", async () => {
@@ -5650,9 +5628,11 @@ Current user request: fresh clean request with clean-skill
       const second = await handlers.onBeforePromptBuild(event, ctx);
       const names = (result: typeof first) =>
         Array.from(
-          (result?.appendSystemContext ?? "").matchAll(
-            /<skill name="([^"]+)">/g,
-          ),
+          (
+            result?.appendSystemContext?.split(
+              "### Working set skills\n\n",
+            )[1] ?? ""
+          ).matchAll(/^- ([^:\n]+)(?::|$)/gm),
           (match) => match[1],
         );
 
@@ -5670,7 +5650,6 @@ Current user request: fresh clean request with clean-skill
         "workspace-only",
       ]);
       expect(first?.appendSystemContext).toContain("### Working set skills");
-      expect(first?.appendSystemContext).toContain("<working_set_skills>");
       expect(classifier).not.toHaveBeenCalled();
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
@@ -5749,13 +5728,15 @@ Current user request: fresh clean request with clean-skill
     );
     const systemContext = result?.appendSystemContext ?? "";
     const renderedNames = Array.from(
-      systemContext.matchAll(/<skill name="([^"]+)">/g),
+      (systemContext.split("### Working set skills\n\n")[1] ?? "").matchAll(
+        /^- ([^:\n]+)(?::|$)/gm,
+      ),
       (match) => match[1],
     );
 
-    expect(systemContext).toContain('<skill name="explicit-only">');
-    expect(systemContext).toContain('<skill name="workspace-only">');
-    expect(systemContext.match(/<skill name="shared">/g)).toHaveLength(1);
+    expect(systemContext).toContain("\n- explicit-only:");
+    expect(systemContext).toContain("\n- workspace-only:");
+    expect(systemContext.match(/^- shared:/gm)).toHaveLength(1);
     expect(systemContext).toContain("Workspace shared winner.");
     expect(systemContext).not.toContain("Lower-precedence explicit copy.");
     expect(renderedNames).toEqual([
@@ -5793,9 +5774,7 @@ Current user request: fresh clean request with clean-skill
     try {
       const result = await handlers.onBeforePromptBuild(event, ctx);
 
-      expect(result?.appendSystemContext).toContain(
-        '<skill name="workspace-only">',
-      );
+      expect(result?.appendSystemContext).toContain("\n- workspace-only:");
       expect(result?.appendSystemContext).toContain(
         "Workspace fallback skill.",
       );
@@ -5846,9 +5825,7 @@ Current user request: fresh clean request with clean-skill
     try {
       const result = await handlers.onBeforePromptBuild(event, ctx);
 
-      expect(result?.appendSystemContext).toContain(
-        '<skill name="workspace-only">',
-      );
+      expect(result?.appendSystemContext).toContain("\n- workspace-only:");
       expect(result?.appendSystemContext).toContain(
         "Workspace resolver fallback skill.",
       );
@@ -5899,9 +5876,7 @@ Current user request: fresh clean request with clean-skill
     try {
       const result = await handlers.onBeforePromptBuild(event, ctx);
 
-      expect(result?.appendSystemContext).toContain(
-        '<skill name="explicit-only">',
-      );
+      expect(result?.appendSystemContext).toContain("\n- explicit-only:");
       expect(result?.appendSystemContext).toContain("Explicit fallback skill.");
       const receipt = warn.mock.calls.find(([message]) =>
         message.startsWith("failed to resolve workspace agent skills "),
@@ -6025,10 +6000,10 @@ Current user request: fresh clean request with clean-skill
       "SKILL.md",
     );
 
-    expect(mainContext).toContain('<skill name="main-only">');
-    expect(mainContext).not.toContain('<skill name="librarian-only">');
-    expect(librarianContext).toContain('<skill name="librarian-only">');
-    expect(librarianContext).not.toContain('<skill name="main-only">');
+    expect(mainContext).toContain("\n- main-only:");
+    expect(mainContext).not.toContain("\n- librarian-only:");
+    expect(librarianContext).toContain("\n- librarian-only:");
+    expect(librarianContext).not.toContain("\n- main-only:");
     expect(resolveAgentWorkspaceDir).toHaveBeenCalledWith(
       expect.anything(),
       "main",
@@ -6071,7 +6046,7 @@ Current user request: fresh clean request with clean-skill
     expect(result?.appendSystemContext).not.toContain(
       "### Using Skill Harness context",
     );
-    expect(result?.appendSystemContext).toContain("<working_set_skills>");
+    expect(result?.appendSystemContext).toContain("### Working set skills");
     expect(classifier).not.toHaveBeenCalled();
   });
 });
