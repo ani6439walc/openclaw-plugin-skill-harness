@@ -108,8 +108,8 @@ describe("createPlugin working-set prompt integration", () => {
       pluginConfig: { routing: { scope: { agents: ["main"] } } },
     });
 
-    expect(context).not.toContain("<working_set_skills>");
-    expect(context).not.toContain('<skill name="static-known">');
+    expect(context).not.toContain("### Working set skills");
+    expect(context).not.toContain("\n- static-known:");
     expect(context).not.toContain("native-default-must-not-load");
     expect(context).not.toContain("native-main-must-not-load");
   });
@@ -145,8 +145,7 @@ describe("createPlugin working-set prompt integration", () => {
     });
 
     expect(context).toContain("### Working set skills");
-    expect(context).toContain("<working_set_skills>");
-    expect(context).toContain('<skill name="static-known">');
+    expect(context).toContain("\n- static-known:");
     expect(context).not.toContain("<available_skills>");
   });
 
@@ -182,8 +181,7 @@ describe("createPlugin working-set prompt integration", () => {
     });
 
     expect(context).toContain("### Working set skills");
-    expect(context).toContain("<working_set_skills>");
-    expect(context).toContain('<skill name="runtime-root-skill">');
+    expect(context).toContain("\n- runtime-root-skill:");
     expect(context).not.toContain("<available_skills>");
   });
 
@@ -209,8 +207,6 @@ describe("createPlugin working-set prompt integration", () => {
     });
 
     expect(context).not.toContain("### Working set skills");
-    expect(context).not.toContain("<working_set_skills>");
-    expect(context).not.toContain('<skill name="');
   });
 
   it("keeps live SDK working-set precedence over registration config", async () => {
@@ -247,7 +243,7 @@ describe("createPlugin working-set prompt integration", () => {
       },
     });
 
-    expect(context).toContain('<skill name="runtime-skill">');
+    expect(context).toContain("\n- runtime-skill:");
     expect(context).not.toContain("registration-skill");
   });
 
@@ -280,8 +276,8 @@ describe("createPlugin working-set prompt integration", () => {
         },
       });
 
-      expect(context).toContain("<working_set_skills>");
-      expect(context).toContain('<skill name="runtime-skill">');
+      expect(context).toContain("### Working set skills");
+      expect(context).toContain("\n- runtime-skill:");
     },
   );
 
@@ -300,7 +296,7 @@ describe("createPlugin working-set prompt integration", () => {
     );
 
     const contextWithAutoLoad = await invoke();
-    expect(contextWithAutoLoad).toContain('<skill name="workspace-skill">');
+    expect(contextWithAutoLoad).toContain("\n- workspace-skill:");
 
     const contextWithoutAutoLoad = await invoke({
       runtimeConfig: {
@@ -335,9 +331,7 @@ describe("createPlugin working-set prompt integration", () => {
     );
 
     const contextWithAutoLoad = await invoke();
-    expect(contextWithAutoLoad).toContain(
-      '<skill name="agent-workshop-skill">',
-    );
+    expect(contextWithAutoLoad).toContain("\n- agent-workshop-skill:");
 
     const contextWithoutAutoLoad = await invoke({
       runtimeConfig: {

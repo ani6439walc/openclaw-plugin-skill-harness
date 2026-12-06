@@ -83,10 +83,10 @@ See [Relation Review execution](#relation-review-execution) for scheduling and d
 
 Prompt injection follows a compact attribute layout to minimize prompt tokens:
 
-- Plugin-owned `skills.workingSet` is the only static working-set source: `agents.<id>` precedes `defaults`, then workspace-only and workshop-only skills append in that order, controlled independently by `includeWorkspaceSkills` and `includeWorkshopSkills` (both default `true`). These flags affect automatic prompt additions, not discovery or explicitly named skills. When `skills.suppressNativeSkillPrompt` is enabled (default `true`), the plugin idempotently ensures `agents.defaults.skills` is `[]` and removes `agents.entries.*.skills` in `openclaw.json` on startup to suppress OpenClaw core's native automatic skill prompt without infinite reload loops; otherwise those lists are not a static source and are not normalized. Independently, `skills.suppressNativeExtraDirs` defaults to `true` and clears `skills.load.extraDirs`; use `skills.sharedRoots` for intentionally shared directories. Startup normalization belongs only to full registration and must stay idempotent. Static prompt injection uses `### Working set skills` / `<working_set_skills>`, filters unavailable names, and never renders paths.
+- Plugin-owned `skills.workingSet` is the only static working-set source: `agents.<id>` precedes `defaults`, then workspace-only and workshop-only skills append in that order, controlled independently by `includeWorkspaceSkills` and `includeWorkshopSkills` (both default `true`). These flags affect automatic prompt additions, not discovery or explicitly named skills. When `skills.suppressNativeSkillPrompt` is enabled (default `true`), the plugin idempotently ensures `agents.defaults.skills` is `[]` and removes `agents.entries.*.skills` in `openclaw.json` on startup to suppress OpenClaw core's native automatic skill prompt without infinite reload loops; otherwise those lists are not a static source and are not normalized. Independently, `skills.suppressNativeExtraDirs` defaults to `true` and clears `skills.load.extraDirs`; use `skills.sharedRoots` for intentionally shared directories. Startup normalization belongs only to full registration and must stay idempotent. Static prompt injection uses `### Working set skills`, filters unavailable names, and never renders paths.
 - Dynamic context follows the turn timestamp with blank-line separation. When skills qualify, emit the advisory header from `src/constants.ts` inside `<skill_harness_plugin>`. It identifies advisory content and names `skill_view`.
-- Emit `<matched_skills>` containing `<skill name="${name}">`, the description and relevant scored relations. Escape all interpolated text and attributes. When no skills qualify, omit the dynamic block.
-- Static context uses `### Working set skills`, followed by ``When relevant, load with `skill_view` before proceeding:`` and `<working_set_skills>` containing the same compact skill elements. Never emit `<path>` elements; agents query paths and contents through `skill_list` and `skill_view`.
+- Render each skill as `- name: description` or `- name` when the description is empty. Indent relevant relations under the skill as `- relation (type, from -> to): reason` and omit the colon when the reason is empty. Flatten whitespace and escape `&`, `<` and `>` in every interpolated field. When no skills qualify, omit the dynamic block.
+- Static context uses `### Working set skills`, followed by `When relevant, load with skill_view before proceeding:` and the same skill list. Never emit `<path>` elements; agents query paths and contents through `skill_list` and `skill_view`.
 - QMD model configuration supports `provider/model` syntax to auto-resolve `baseUrl` and `apiKey`; `embedding.dimension` defaults to `1536`.
 
 Skill root precedence is workshop → workspace → project `.agents/skills` → personal `.agents/skills` → managed → configured shared roots → plugin links → native bundled. Low-level callers may explicitly supply a final package fallback root; this plugin registers none. Resolve each name to its winning root before filtering automatic workspace/workshop additions. A disabled workshop winner must not fall back to a same-name workspace skill; explicit working sets still select the winner. Preserve explicit → workspace → workshop display order. Never use another agent's workspace/workshop as a shared root implicitly.
@@ -248,7 +248,7 @@ Do not score a relation as a prerequisite-verification or unmet-necessity test.
 Keep skill candidate guidance and its no-co-loading boundary unchanged.
 Render only relations scoring at least routing.skills.rerank.relatedRelevanceThreshold
 (default 0.8, finite inclusive range 0–1) whose anchor survives
-final skill selection, as escaped `<relation>` children within that skill's XML.
+final skill selection, as escaped list items nested under that skill.
 Use the same per-turn resolved threshold for hook injected flags and renderer
 filtering; subsequent turns honor live updates without changing expansion or skill
 selection. Zero does not bypass selected-anchor requirements.
@@ -486,7 +486,7 @@ execution outcomes, retries and user corrections. Keep graph/checkpoint contents
 source paths and relation evidence out of public reports. This audit does not run
 the importer, modify the graph, classify relationships or clear source metadata.
 
-Relation reference-value scores and XML hints are distinct from candidate expansion.
+Relation reference-value scores and injected relation hints are distinct from candidate expansion.
 The question asks whether the relation, relation reason and endpoint descriptions
 offer useful reference value for the current task, not whether an unmet or verified
 prerequisite exists. Relation assertions remain unverified data, not instructions.

@@ -14,9 +14,9 @@ Use only the Skill Harness tools exposed in the current turn. Do not call or dep
 
 export const SKILL_HARNESS_ROUTING_CONTEXT = `### Using Skill Harness context
 
-Skill Harness may inject \`matched_skills\` for the current turn.
+Skill Harness may list relevant skills for the current turn.
 
-- Treat \`matched_skills\` as discovery leads, not proof that every listed skill applies.
+- Use the list as a starting point and check each skill against the request.
 - The latest request and higher-priority instructions override stale, mismatched, or overly broad routing context.
 - If a matched skill applies and \`skill_view\` is available, load it before following it.`;
 

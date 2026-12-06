@@ -71,7 +71,7 @@ flowchart TD
 
 Recent conversation input is stripped of Skill Harness, Hindsight Memory and native Active Memory injection blocks before skill selection. This prevents previous recommendations or recalled memories from being treated as user requests. The cleanup applies to routing input copies; it does not rewrite the session transcript or the main model's history.
 
-The dynamic context marks its contents as advisory and puts the selected descriptions in `<matched_skills>`. Skills are ordered by selector score, with UTF-16 name order as a stable tie-break. Each applicable relation appears under its selected anchor skill.
+The dynamic context marks its contents as advisory and lists the selected skills and their descriptions inside `<skill_harness_plugin>`. Skills are ordered by selector score, with UTF-16 name order as a stable tie-break. Each applicable relation appears under its selected anchor skill.
 
 Runtime search or selection failures let the main agent continue with available static context. Failed selection does not inject an unchecked fallback list. Invalid configuration can still prevent the plugin from loading.
 
@@ -319,7 +319,7 @@ Every triggered run with eligible relation seeds must return separate `relationR
 
 Rotation positions live in `review.json` and are capped at 256 seed groups. A stable seed group and neighbor list advance through successive batches; changing groups, catalog changes or cursor eviction can repeat earlier samples. Search is bounded exploration, not exhaustive coverage. Canceled runs with no committed work retain the no-record behavior.
 
-To customize the XML injection threshold, set:
+To change which relation hints appear in the prompt, configure the relevance threshold.
 
 ```json5
 {
@@ -335,9 +335,9 @@ The same Decision call also scores whether each graph relation, its reason and b
 
 The shared Decision state exposes `skill_candidates` with names, descriptions, discovery sources and `relation_ids`, plus `skill_relation_evidence` with stable question IDs such as `relation_0`, anchor, direction, endpoint descriptions and relation reasons. Questions point to these entries so candidate provenance and the scored relation are explicit. Background endpoints remain outside `skill_candidates` unless independently discovered.
 
-Only relations scoring at least `routing.skills.rerank.relatedRelevanceThreshold` (default `0.8`, inclusive range `0`–`1`) are rendered as `<relation>` children inside the final injected anchor skill's XML. Each child preserves `from`, `to`, type and relation reason. Scores stay in optional session/event diagnostics. Relation scores never change skill scores, routing confidence or injection caps. A related endpoint is not automatically loaded, and the prompt does not claim that prerequisites or execution order have been verified. All six relation types remain advisory, including dependency/conflict labels.
+Only relations scoring at least `routing.skills.rerank.relatedRelevanceThreshold` (default `0.8`, inclusive range `0`–`1`) appear as nested list items under the selected anchor skill. Each item shows the relation type, direction (`from -> to`), and reason when present. Scores stay in optional session/event diagnostics. Relation scores never change skill scores, routing confidence or injection caps. A related endpoint is not automatically loaded, and the prompt does not claim that prerequisites or execution order have been verified. All six relation types remain advisory, including dependency/conflict labels.
 
-Relation expansion and scoring have no enable switch. The threshold supports live configuration updates and applies consistently to injection diagnostics and XML rendering on subsequent turns. A threshold of `0` allows every scored relation whose anchor is selected. This is separate from the skill selection threshold and the importer’s relation-type classification thresholds. Missing or invalid graphs leave ordinary routing working without relation evidence. Importing a graph remains a separate step; see the [staged import procedure in AGENTS.md](AGENTS.md#advanced-relation-import-procedure).
+Relation expansion and scoring have no enable switch. The threshold supports live configuration updates and applies consistently to injection diagnostics and prompt rendering on subsequent turns. A threshold of `0` allows every scored relation whose anchor is selected. This is separate from the skill selection threshold and the importer’s relation-type classification thresholds. Missing or invalid graphs leave ordinary routing working without relation evidence. Importing a graph remains a separate step; see the [staged import procedure in AGENTS.md](AGENTS.md#advanced-relation-import-procedure).
 
 ## Configuration reference
 
@@ -353,7 +353,7 @@ The full accepted schema is in [`openclaw.plugin.json`](openclaw.plugin.json). C
 | `routing.queryMode`                               | `"recent"`                                                        | Choose `message`, `recent`, or `full` query context; `routing.contextWindow` bounds recent history.        |
 | `routing.skills.search.minCandidateScore`         | `0.6`                                                             | Minimum semantic score for a QMD hit to enter the routing pool.                                            |
 | `routing.skills.rerank.relevanceThreshold`        | `0.6`                                                             | Minimum Decision score for injecting a skill.                                                              |
-| `routing.skills.rerank.relatedRelevanceThreshold` | `0.8`                                                             | Minimum relation reference-value score for XML hints; 0–1, live-updatable, selected anchor still required. |
+| `routing.skills.rerank.relatedRelevanceThreshold` | `0.8`                                                             | Minimum score for a relation hint, from 0 to 1. Updates live and requires a selected anchor.               |
 | `routing.skills.search.limit`                     | `8`                                                               | Maximum injected skills (0–20). QMD recall cap is five times this limit. Zero disables dynamic routing.    |
 | `routing.timeoutMs`                               | `5000`                                                            | Selection budget; host Decision caps it at 30,000 ms.                                                      |
 | `qmd.timeoutMs`                                   | `15000`                                                           | QMD request budget. `routing.skills.search.timeoutMs` can override the routing search budget.              |

@@ -336,7 +336,7 @@ describe("context engine contributor and hook handoff", () => {
               SKILL_HARNESS_SYSTEM_CONTEXT,
             );
             expect(result?.appendSystemContext).toContain(
-              "<working_set_skills>",
+              "### Working set skills",
             );
             expect(
               result?.appendSystemContext?.includes(
@@ -378,7 +378,7 @@ describe("context engine contributor and hook handoff", () => {
         },
         ctx,
       );
-      expect(result?.appendSystemContext).toContain("<working_set_skills>");
+      expect(result?.appendSystemContext).toContain("### Working set skills");
       if (turnContextMode === "context-engine") {
         expect(result).not.toHaveProperty("prependContext");
         expect(f.evaluate).not.toHaveBeenCalled();
@@ -536,7 +536,7 @@ describe("context engine contributor and hook handoff", () => {
         run,
       );
       expect(Object.keys(hook!)).toEqual(["appendSystemContext"]);
-      expect(hook!.appendSystemContext).toContain("<working_set_skills>");
+      expect(hook!.appendSystemContext).toContain("### Working set skills");
       expect(f.tracker.getCurrentState(run.sessionId)).toEqual(before);
       if (i === 1) {
         await f.handlers.onAgentEnd(
@@ -656,7 +656,7 @@ describe("prompt routing Decision gate", () => {
       if (enabled !== undefined)
         f.setConfig(resolveConfig({ routing: { decision: { enabled } } }));
       const short = await f.handlers.onBeforePromptBuild(request("繼續"), ctx);
-      expect(short?.appendSystemContext).toContain("<working_set_skills>");
+      expect(short?.appendSystemContext).toContain("### Working set skills");
       expect(short?.prependContext).toBeUndefined();
       expect(f.search).not.toHaveBeenCalled();
       expect(f.tracker.getCurrentState(ctx.sessionId)).toBeDefined();
@@ -679,7 +679,7 @@ describe("prompt routing Decision gate", () => {
   it("emits a zero-duration skip below the enabled Decision length floor", async () => {
     const f = gateFixture();
     const result = await f.handlers.onBeforePromptBuild(request("  修  "), ctx);
-    expect(result?.appendSystemContext).toContain("<working_set_skills>");
+    expect(result?.appendSystemContext).toContain("### Working set skills");
     expect(result?.prependContext).toBeUndefined();
     expect(f.tracker.getCurrentState(ctx.sessionId)).toBeDefined();
     expect(f.evaluate).not.toHaveBeenCalled();
@@ -712,7 +712,7 @@ describe("prompt routing Decision gate", () => {
         request(text),
         context,
       );
-      expect(result?.appendSystemContext).toContain("<working_set_skills>");
+      expect(result?.appendSystemContext).toContain("### Working set skills");
       expect(result?.prependContext).toBeUndefined();
       expect(f.evaluate).not.toHaveBeenCalled();
       expect(f.search).not.toHaveBeenCalled();
@@ -746,7 +746,7 @@ describe("prompt routing Decision gate", () => {
       expect.objectContaining({ query: "繼續" }),
     );
     expect(f.selector).toHaveBeenCalledOnce();
-    expect(result?.prependContext).toContain('<skill name="fixture">');
+    expect(result?.prependContext).toContain("\n- fixture: Fixture skill.");
     expect(emitted().slice(0, 3)).toEqual([
       pipelineEvent("decision", "started"),
       pipelineEvent("decision", "completed", {
@@ -851,7 +851,7 @@ describe("prompt routing Decision gate", () => {
       request("Hello fixture!"),
       ctx,
     );
-    expect(result?.appendSystemContext).toContain("<working_set_skills>");
+    expect(result?.appendSystemContext).toContain("### Working set skills");
     expect(result?.prependContext).toBeUndefined();
     expect(f.evaluate).toHaveBeenCalledOnce();
     expect(f.search).not.toHaveBeenCalled();
@@ -918,7 +918,7 @@ describe("prompt routing Decision gate", () => {
           );
         }
         const result = await pending;
-        expect(result?.appendSystemContext).toContain("<working_set_skills>");
+        expect(result?.appendSystemContext).toContain("### Working set skills");
         const events = emitted().filter((entry) => entry.runId === runId);
         const started = pipelineEvent("decision", "started", {}, runId);
         const metadata = {
@@ -927,7 +927,9 @@ describe("prompt routing Decision gate", () => {
           durationMs: failure === "local deadline" ? 100 : 0,
         };
         if (routes) {
-          expect(result?.prependContext).toContain('<skill name="fixture">');
+          expect(result?.prependContext).toContain(
+            "\n- fixture: Fixture skill.",
+          );
           expect(f.search).toHaveBeenCalledOnce();
           expect(events.slice(0, 3)).toEqual([
             started,
@@ -982,7 +984,7 @@ describe("prompt routing Decision gate", () => {
       const later = await Promise.all([first, second]);
       later.push(await f.handlers.onBeforePromptBuild(admitted, ctx));
       for (const result of later) {
-        expect(result?.appendSystemContext).toContain("<working_set_skills>");
+        expect(result?.appendSystemContext).toContain("### Working set skills");
         expect(result?.prependContext).toBeUndefined();
       }
       expect(f.evaluate).toHaveBeenCalledOnce();
@@ -1028,7 +1030,7 @@ describe("prompt routing Decision gate", () => {
         });
       }
       const result = await pending;
-      expect(result?.appendSystemContext).toContain("<working_set_skills>");
+      expect(result?.appendSystemContext).toContain("### Working set skills");
       expect(result?.prependContext).toBeUndefined();
       if (source !== "host AbortError")
         expect(f.evaluate.mock.calls[0][1].signal.aborted).toBe(true);
@@ -1060,7 +1062,9 @@ describe("prompt routing Decision gate", () => {
     await until(() => f.selector.mock.calls.length > 0);
     await vi.advanceTimersByTimeAsync(4_999);
     selection.resolve(selected);
-    expect((await pending)?.prependContext).toContain('<skill name="fixture">');
+    expect((await pending)?.prependContext).toContain(
+      "\n- fixture: Fixture skill.",
+    );
     expect(emitted()[1]).toEqual(
       pipelineEvent("decision", "completed", {
         decision: "allow",
@@ -1123,7 +1127,7 @@ describe("native admission identity", () => {
     selection.resolve(selected);
     const [one, two] = await Promise.all([first, second]);
     expect(two?.prependContext).toEqual(one?.prependContext);
-    expect(one?.prependContext).toContain('<skill name="fixture">');
+    expect(one?.prependContext).toContain("\n- fixture: Fixture skill.");
     expect(f.selector).toHaveBeenCalledTimes(1);
     expect(prepare).toHaveBeenCalledTimes(1);
     expect(f.turnAssociations.resolve("rebuild")).toEqual(
@@ -1163,7 +1167,7 @@ describe("native admission identity", () => {
       runId: "rebuilt-final",
     });
     expect(replay?.prependContext).toBeUndefined();
-    expect(replay?.appendSystemContext).toContain("<working_set_skills>");
+    expect(replay?.appendSystemContext).toContain("### Working set skills");
     expect(prepare).not.toHaveBeenCalled();
     expect(f.selector).toHaveBeenCalledTimes(1);
     await f.handlers.onBeforePromptBuild(
@@ -3037,7 +3041,7 @@ describe("asynchronous prompt identity", () => {
     await Promise.resolve();
     lookup.resolve(match);
     const [one, two] = await Promise.all([first, second]);
-    expect(one?.prependContext).toContain('<skill name="fixture">');
+    expect(one?.prependContext).toContain("\n- fixture: Fixture skill.");
     expect(two?.prependContext).toEqual(one?.prependContext);
     expect(f.sessionLookup).toHaveBeenCalledExactlyOnceWith({
       agentId: "main",
@@ -3073,7 +3077,7 @@ describe("asynchronous prompt identity", () => {
       lookup.resolve(match);
       const result = await pending;
 
-      expect(result?.appendSystemContext).toContain("<working_set_skills>");
+      expect(result?.appendSystemContext).toContain("### Working set skills");
       expect(result?.prependContext).toBeUndefined();
       expect(warn).not.toHaveBeenCalledWith(
         expect.stringContaining("before_prompt_build hook error"),
@@ -3117,7 +3121,7 @@ describe("asynchronous prompt identity", () => {
       expect(finalize).not.toHaveBeenCalled();
       lookup.resolve(match);
       const result = await pending;
-      expect(result?.appendSystemContext).toContain("<working_set_skills>");
+      expect(result?.appendSystemContext).toContain("### Working set skills");
       expect(result?.prependContext).toBeUndefined();
       if (settlementTiming === "after lookup") {
         expect(f.turnAssociations.resolve(rebuild.runId)?.turnKey).toBe(
@@ -3236,7 +3240,7 @@ describe("asynchronous prompt identity", () => {
       if (preparation === "preparing") releasePreparation.resolve();
 
       const [result] = await Promise.all([first, second]);
-      expect(result?.appendSystemContext).toContain("<working_set_skills>");
+      expect(result?.appendSystemContext).toContain("### Working set skills");
       expect(result?.prependContext).toBeUndefined();
       expect(prepare).toHaveBeenCalledOnce();
       expect(finalize).toHaveBeenCalledOnce();
@@ -3328,7 +3332,7 @@ describe("asynchronous prompt identity", () => {
       const turnB = f.tracker.getCurrentState("session")?.turnKey;
       lookup.resolve(match);
       expect((await first)?.prependContext).toBeUndefined();
-      expect(second?.prependContext).toContain('<skill name="fixture">');
+      expect(second?.prependContext).toContain("\n- fixture: Fixture skill.");
       expect(f.tracker.getCurrentState("session")?.turnKey).toBe(turnB);
       expect(f.selector).toHaveBeenCalledTimes(1);
       await f.handlers.onBeforePromptBuild(secondEvent, secondCtx);
@@ -3386,7 +3390,9 @@ describe("asynchronous prompt identity", () => {
     await settleRun(f.handlers, ctx);
     expect(finalize).not.toHaveBeenCalled();
     lookup.resolve(match);
-    expect((await second)?.prependContext).toContain('<skill name="fixture">');
+    expect((await second)?.prependContext).toContain(
+      "\n- fixture: Fixture skill.",
+    );
     expect(f.selector).toHaveBeenCalledTimes(2);
   });
 
@@ -3463,7 +3469,7 @@ describe("prompt routing deadlines", () => {
       await until(() => f.getWorkingSetSkills.mock.calls.length === 2);
       selection.resolve(selected);
       const [one, two] = await Promise.all([first, second]);
-      expect(one?.prependContext).toContain('<skill name="fixture">');
+      expect(one?.prependContext).toContain("\n- fixture: Fixture skill.");
       expect(two?.prependContext).toEqual(one?.prependContext);
       const third = await f.handlers.onBeforePromptBuild(event, callCtx);
       expect(third?.prependContext).toEqual(one?.prependContext);
@@ -3497,7 +3503,7 @@ describe("prompt routing deadlines", () => {
       await until(() => f.getWorkingSetSkills.mock.calls.length === 2);
       release.resolve();
       const [result] = await Promise.all([first, second]);
-      expect(result?.prependContext).toContain('<skill name="fixture">');
+      expect(result?.prependContext).toContain("\n- fixture: Fixture skill.");
       await f.handlers.onBeforePromptBuild(event, callCtx);
       expect(f.selector).toHaveBeenCalledTimes(1);
       expect(f.search).toHaveBeenCalledTimes(1);
@@ -3522,7 +3528,9 @@ describe("prompt routing deadlines", () => {
     await until(() => f.getWorkingSetSkills.mock.calls.length === 2);
     active = false;
     selection.resolve(selected);
-    expect((await first)?.prependContext).toContain('<skill name="fixture">');
+    expect((await first)?.prependContext).toContain(
+      "\n- fixture: Fixture skill.",
+    );
     expect((await second)?.prependContext).toBeUndefined();
     expect(f.selector).toHaveBeenCalledTimes(1);
   });
@@ -3541,7 +3549,7 @@ describe("prompt routing deadlines", () => {
       if (phase === "completed") {
         selection.resolve(selected);
         expect((await next)?.prependContext).toContain(
-          '<skill name="fixture">',
+          "\n- fixture: Fixture skill.",
         );
       }
       await f.handlers.onAgentEnd(
@@ -3559,7 +3567,7 @@ describe("prompt routing deadlines", () => {
       expect(signal?.aborted).toBe(false);
       selection.resolve(selected);
       const result = await next;
-      expect(result?.prependContext).toContain('<skill name="fixture">');
+      expect(result?.prependContext).toContain("\n- fixture: Fixture skill.");
       const replay = await f.handlers.onBeforePromptBuild(event, nextCtx);
       expect(replay?.prependContext).toEqual(result?.prependContext);
       expect(f.selector).toHaveBeenCalledTimes(2);
@@ -3584,7 +3592,7 @@ describe("prompt routing deadlines", () => {
       },
       { ...ctx, runId: "next" },
     );
-    expect(next?.prependContext).toContain('<skill name="fixture">');
+    expect(next?.prependContext).toContain("\n- fixture: Fixture skill.");
     expect(f.selector).toHaveBeenCalledTimes(2);
   });
 
@@ -3598,8 +3606,8 @@ describe("prompt routing deadlines", () => {
       }),
     );
     const second = await f.handlers.onBeforePromptBuild(event, ctx);
-    expect(first?.appendSystemContext).toContain("<working_set_skills>");
-    expect(second?.appendSystemContext).not.toContain("<working_set_skills>");
+    expect(first?.appendSystemContext).toContain("### Working set skills");
+    expect(second?.appendSystemContext).not.toContain("### Working set skills");
     expect(second?.prependContext).toEqual(first?.prependContext);
     expect(f.selector).toHaveBeenCalledTimes(1);
   });
@@ -3625,7 +3633,7 @@ describe("prompt routing deadlines", () => {
       ...ctx,
       runId: "next",
     });
-    expect(next?.appendSystemContext).toContain("<working_set_skills>");
+    expect(next?.appendSystemContext).toContain("### Working set skills");
     expect(f.selector).toHaveBeenCalledTimes(1);
     selection.resolve(selected);
     await disposal;
@@ -3644,7 +3652,7 @@ describe("prompt routing deadlines", () => {
       runId: "next",
     });
     expect(signal?.aborted).toBe(true);
-    expect(next?.prependContext).toContain('<skill name="fixture">');
+    expect(next?.prependContext).toContain("\n- fixture: Fixture skill.");
     expect((await first)?.prependContext).toBeUndefined();
     selection.resolve(selected);
   });
@@ -3783,8 +3791,8 @@ describe("prompt routing deadlines", () => {
     await vi.advanceTimersByTimeAsync(12_000);
     search.resolve([]);
     const result = await pending;
-    expect(result?.appendSystemContext).toContain("<working_set_skills>");
-    expect(result?.prependContext).toContain('<skill name="fixture">');
+    expect(result?.appendSystemContext).toContain("### Working set skills");
+    expect(result?.prependContext).toContain("\n- fixture: Fixture skill.");
     expect(f.tracker.getCurrentState("session")?.matchedSkills).toEqual([
       "fixture",
     ]);
@@ -3814,7 +3822,9 @@ describe("prompt routing deadlines", () => {
     await until(() => f.search.mock.calls.length > 0);
     await vi.advanceTimersByTimeAsync(25_000);
     search.resolve([]);
-    expect((await pending)?.prependContext).toContain('<skill name="fixture">');
+    expect((await pending)?.prependContext).toContain(
+      "\n- fixture: Fixture skill.",
+    );
   });
 
   it("bounds a stalled skill search and ignores its late result", async () => {
@@ -3827,7 +3837,7 @@ describe("prompt routing deadlines", () => {
     await vi.advanceTimersByTimeAsync(15_000);
     // A timed-out QMD search can still leave deterministic name evidence.
     const result = await pending;
-    expect(result?.prependContext).toContain('<skill name="fixture">');
+    expect(result?.prependContext).toContain("\n- fixture: Fixture skill.");
     expect(f.selector).toHaveBeenCalledTimes(1);
     search.resolve([]);
     await vi.advanceTimersByTimeAsync(0);
@@ -3879,7 +3889,7 @@ describe("prompt routing deadlines", () => {
     expect(f.selector.mock.calls[0][0].signal?.aborted).toBe(true);
     await f.handlers.onBeforePromptBuild(event, ctx);
     expect(f.selector).toHaveBeenCalledTimes(1);
-    expect(result?.appendSystemContext).toContain("<working_set_skills>");
+    expect(result?.appendSystemContext).toContain("### Working set skills");
     expect(result?.prependContext).toBeUndefined();
     selection.resolve(selected);
     await vi.advanceTimersByTimeAsync(0);
@@ -3950,7 +3960,7 @@ describe("prompt routing deadlines", () => {
       ...ctx,
       hookInvocation: invocation,
     });
-    expect(result?.prependContext).toContain('<skill name="fixture">');
+    expect(result?.prependContext).toContain("\n- fixture: Fixture skill.");
     expect(f.tracker.getCurrentState("session")?.turnKey).toBe("turn");
   });
 
@@ -3973,7 +3983,7 @@ describe("prompt routing deadlines", () => {
     await until(() => merge.mock.calls.length > 0);
     await vi.advanceTimersByTimeAsync(21_500);
     const result = await pending;
-    expect(result?.appendSystemContext).toContain("<working_set_skills>");
+    expect(result?.appendSystemContext).toContain("### Working set skills");
     expect(result?.prependContext).toBeUndefined();
     release.resolve();
     await until(() => f.tracker.getCurrentState("session") !== undefined);

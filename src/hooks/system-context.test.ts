@@ -47,7 +47,7 @@ describe("SKILL_HARNESS_SYSTEM_CONTEXT", () => {
     ).toBe(true);
     expect(SKILL_HARNESS_ROUTING_CONTEXT).not.toContain('<intent name="...">');
     expect(SKILL_HARNESS_ROUTING_CONTEXT).not.toContain("intent guidance");
-    expect(SKILL_HARNESS_ROUTING_CONTEXT).toContain("matched_skills");
+    expect(SKILL_HARNESS_ROUTING_CONTEXT).toContain("list relevant skills");
     expect(SKILL_HARNESS_ROUTING_CONTEXT).not.toContain(
       "intent_matched_skills",
     );
