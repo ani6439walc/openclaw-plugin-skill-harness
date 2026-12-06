@@ -5,9 +5,14 @@ import path from "node:path";
 export async function resolveConfinedPath(
   root: string,
   candidate: string,
+  includeSegment?: (name: string) => boolean,
 ): Promise<string | undefined> {
   try {
-    return await resolveFromRoot(await fs.realpath(root), candidate);
+    return await resolveFromRoot(
+      await fs.realpath(root),
+      candidate,
+      includeSegment,
+    );
   } catch {
     return;
   }
@@ -16,6 +21,7 @@ export async function resolveConfinedPath(
 async function resolveFromRoot(
   rootReal: string,
   candidate: string,
+  includeSegment?: (name: string) => boolean,
 ): Promise<string | undefined> {
   try {
     const candidateReal = await fs.realpath(candidate);
@@ -23,7 +29,10 @@ async function resolveFromRoot(
     if (
       relative === ".." ||
       relative.startsWith(`..${path.sep}`) ||
-      path.isAbsolute(relative)
+      path.isAbsolute(relative) ||
+      (relative &&
+        includeSegment &&
+        !relative.split(path.sep).every(includeSegment))
     )
       return;
     return candidateReal;
@@ -35,8 +44,11 @@ async function resolveFromRoot(
 export async function resolveConfinedFile(
   root: string,
   candidate: string,
+  includeSegment?: (name: string) => boolean,
 ): Promise<string | undefined> {
-  return regularFile(await resolveConfinedPath(root, candidate));
+  return regularFile(
+    await resolveConfinedPath(root, candidate, includeSegment),
+  );
 }
 
 async function regularFile(
@@ -54,6 +66,7 @@ async function regularFile(
 export async function listConfinedFiles(
   root: string,
   directory: string,
+  includeSegment?: (name: string) => boolean,
 ): Promise<string[]> {
   let rootReal: string;
   try {
@@ -62,7 +75,7 @@ export async function listConfinedFiles(
     return [];
   }
   async function walk(dir: string, ancestors: Set<string>): Promise<string[]> {
-    const resolved = await resolveFromRoot(rootReal, dir);
+    const resolved = await resolveFromRoot(rootReal, dir, includeSegment);
     if (!resolved || ancestors.has(resolved)) return [];
     const nextAncestors = new Set(ancestors).add(resolved);
     try {
@@ -71,8 +84,13 @@ export async function listConfinedFiles(
       for (const entry of entries.sort((a, b) =>
         a.name.localeCompare(b.name),
       )) {
+        if (includeSegment && !includeSegment(entry.name)) continue;
         const entryPath = path.join(dir, entry.name);
-        if (await regularFile(await resolveFromRoot(rootReal, entryPath)))
+        if (
+          await regularFile(
+            await resolveFromRoot(rootReal, entryPath, includeSegment),
+          )
+        )
           files.push(entryPath);
         else if (entry.isDirectory() || entry.isSymbolicLink())
           files.push(...(await walk(entryPath, nextAncestors)));

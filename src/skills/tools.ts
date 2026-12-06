@@ -402,13 +402,13 @@ export function registerSkillTools(
           name: "skill_view",
           label: "View Skill",
           description:
-            "Read a visible OpenClaw skill's SKILL.md content, or read one of its linked support files under references, templates, scripts, assets, or examples. Read the complete skill before following its workflow. Returned relations are unverified relation assertions, not required dependencies or hard conflicts; source identifies author-import or review provenance, and incoming relations retain their original predicate direction.",
+            "Read a visible OpenClaw skill's SKILL.md content, or read a companion file in its directory. Read the complete skill before following its workflow. Returned relations are unverified relation assertions, not required dependencies or hard conflicts; source identifies author-import or review provenance, and incoming relations retain their original predicate direction.",
           parameters: Type.Object({
             name: Type.String({ description: "Skill name to read." }),
             file_path: Type.Optional(
               Type.String({
                 description:
-                  "Optional support file path under references/, templates/, scripts/, assets/, or examples/.",
+                  "Relative companion file path, such as SKILL-MECHANICS.md or docs/guide.md. Omit to read SKILL.md. Dot-prefixed segments and node_modules are excluded.",
               }),
             ),
           }),

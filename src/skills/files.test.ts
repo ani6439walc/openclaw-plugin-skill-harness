@@ -5,7 +5,6 @@ import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { readAvailableSkill } from "./files.js";
 import type { OpenClawPluginApi } from "../../api.js";
-import type { IntentCatalogEntry } from "../types.js";
 
 function createApi(stateDir: string, workspaceDir: string): OpenClawPluginApi {
   return {
@@ -21,7 +20,6 @@ function writeSkill(root: string): void {
   const skillDir = path.join(root, "skills", "writer");
   fs.mkdirSync(path.join(skillDir, "references"), { recursive: true });
   fs.mkdirSync(path.join(skillDir, "templates"), { recursive: true });
-  fs.mkdirSync(path.join(skillDir, "private"), { recursive: true });
   fs.writeFileSync(
     path.join(skillDir, "SKILL.md"),
     "---\nname: writer\ndescription: Write well.\n---\n\n# Writer\n",
@@ -31,7 +29,6 @@ function writeSkill(root: string): void {
     "Style guide",
   );
   fs.writeFileSync(path.join(skillDir, "templates", "note.md"), "Template");
-  fs.writeFileSync(path.join(skillDir, "private", "secret.md"), "Secret");
 }
 
 function writeStats(stateDir: string): void {
@@ -202,47 +199,89 @@ describe("readAvailableSkill", () => {
     });
   });
 
-  it("rejects unknown skills and unsafe support paths", async () => {
-    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "skill-files-"));
-    const workspaceDir = path.join(tmp, "workspace");
-    const stateDir = path.join(tmp, "state");
-    const api = createApi(stateDir, workspaceDir);
-    writeSkill(workspaceDir);
-
-    await expect(
-      readAvailableSkill({
-        api,
-        agentId: "main",
-        name: "missing",
-        cacheTtlMs: 0,
-      }),
-    ).resolves.toMatchObject({ success: false });
-    await expect(
-      readAvailableSkill({
-        api,
-        agentId: "main",
-        name: "writer",
-        filePath: "../secret.md",
-        cacheTtlMs: 0,
-      }),
-    ).resolves.toMatchObject({ success: false });
-    await expect(
-      readAvailableSkill({
-        api,
-        agentId: "main",
-        name: "writer",
-        filePath: "/etc/passwd",
-        cacheTtlMs: 0,
-      }),
-    ).resolves.toMatchObject({ success: false });
-    await expect(
-      readAvailableSkill({
-        api,
+  it("lists and reads visible companion files and rejects excluded paths", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "skill-companions-"));
+    try {
+      const workspaceDir = path.join(tmp, "workspace");
+      writeSkill(workspaceDir);
+      const root = path.join(workspaceDir, "skills", "writer");
+      const other = [
+        "agents/reviewer.md",
+        "docs/guide.md",
+        "resources/theme.css",
+        "SKILL-MECHANICS.md",
+      ];
+      const excluded = [
+        ".env",
+        ".git/config",
+        ".github/workflows/ci.yml",
+        "docs/.DS_Store",
+        "references/.cache/content",
+        "node_modules/pkg/file.js",
+        "docs/node_modules/pkg/file.js",
+      ];
+      for (const file of [...other, ...excluded]) {
+        const target = path.join(root, file);
+        fs.mkdirSync(path.dirname(target), { recursive: true });
+        fs.writeFileSync(target, file);
+      }
+      fs.symlinkSync(".env", path.join(root, "hidden-alias"));
+      fs.symlinkSync("node_modules", path.join(root, "packages"));
+      const params = {
+        api: createApi(path.join(tmp, "state"), workspaceDir),
         agentId: "main",
         name: "writer",
-        filePath: "private/secret.md",
-        cacheTtlMs: 0,
-      }),
-    ).resolves.toMatchObject({ success: false });
+        homeDir: path.join(tmp, "home"),
+      };
+      const main = await readAvailableSkill(params);
+      expect(main).toMatchObject({
+        success: true,
+        linked_files: {
+          references: ["references/style.md"],
+          templates: ["templates/note.md"],
+          other,
+        },
+      });
+      for (const filePath of other) {
+        expect(await readAvailableSkill({ ...params, filePath })).toMatchObject(
+          {
+            success: true,
+            file: filePath,
+            content: filePath,
+          },
+        );
+      }
+      for (const filePath of [
+        ...excluded,
+        "hidden-alias",
+        "packages/pkg/file.js",
+        "",
+        "  ",
+        "../writer/docs/guide.md",
+        "docs/../references/style.md",
+        path.join(root, "docs/guide.md"),
+      ]) {
+        expect(
+          await readAvailableSkill({ ...params, filePath }),
+          filePath,
+        ).toMatchObject({
+          success: false,
+          available_files: { other },
+        });
+      }
+      for (const filePath of ["SKILL.md", "./SKILL.md"]) {
+        expect(await readAvailableSkill({ ...params, filePath })).toMatchObject(
+          {
+            success: false,
+            error: "Omit file_path to read SKILL.md",
+          },
+        );
+      }
+      expect(
+        await readAvailableSkill({ ...params, name: "missing" }),
+      ).toMatchObject({ success: false });
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
   });
 });

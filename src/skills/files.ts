@@ -18,17 +18,25 @@ const SUPPORT_DIRECTORIES = [
   "examples",
 ] as const;
 
-type SupportDirectory = (typeof SUPPORT_DIRECTORIES)[number];
+function isSupportFileSegment(name: string): boolean {
+  return !name.startsWith(".") && name !== "node_modules";
+}
 
 export async function listLinkedSkillFiles(
   skillDir: string,
 ): Promise<LinkedSkillFiles | undefined> {
   const linkedFiles: LinkedSkillFiles = {};
-  for (const dirName of SUPPORT_DIRECTORIES) {
-    const files = (
-      await listConfinedFiles(skillDir, path.join(skillDir, dirName))
-    ).map((file) => path.relative(skillDir, file).split(path.sep).join("/"));
-    if (files.length > 0) linkedFiles[dirName] = files;
+  for (const file of await listConfinedFiles(
+    skillDir,
+    skillDir,
+    isSupportFileSegment,
+  )) {
+    const relative = path.relative(skillDir, file).split(path.sep).join("/");
+    if (relative === "SKILL.md") continue;
+    const group =
+      SUPPORT_DIRECTORIES.find((dir) => relative.startsWith(dir + "/")) ??
+      "other";
+    (linkedFiles[group] ??= []).push(relative);
   }
   return Object.keys(linkedFiles).length > 0 ? linkedFiles : undefined;
 }
@@ -44,28 +52,23 @@ function validateSupportPath(
     } {
   const trimmed = filePath.trim();
   if (!trimmed) return { success: false, error: "file_path cannot be blank" };
-  if (path.isAbsolute(trimmed)) {
+  if (path.win32.parse(trimmed).root) {
     return { success: false, error: "file_path must be relative" };
   }
-  const normalizedFilePath = path.normalize(trimmed);
-  if (
-    normalizedFilePath === ".." ||
-    normalizedFilePath.startsWith(`..${path.sep}`) ||
-    normalizedFilePath.includes(`${path.sep}..${path.sep}`)
-  ) {
+  const segments = trimmed.split(path.sep === "\\" ? /[\\/]/ : "/");
+  if (segments.includes("..")) {
     return { success: false, error: "file_path cannot contain traversal" };
   }
-  const firstSegment = normalizedFilePath.split(path.sep)[0];
-  if (!SUPPORT_DIRECTORIES.includes(firstSegment as SupportDirectory)) {
+  const resolvedPath = path.resolve(skillDir, trimmed);
+  const normalizedFilePath = path.relative(skillDir, resolvedPath);
+  if (normalizedFilePath === "SKILL.md") {
+    return { success: false, error: "Omit file_path to read SKILL.md" };
+  }
+  if (!segments.every(isSupportFileSegment)) {
     return {
       success: false,
-      error: `file_path must be under one of: ${SUPPORT_DIRECTORIES.join(", ")}`,
+      error: "file_path cannot contain dot-prefixed segments or node_modules",
     };
-  }
-  const resolvedPath = path.resolve(skillDir, normalizedFilePath);
-  const relative = path.relative(skillDir, resolvedPath);
-  if (relative.startsWith("..") || path.isAbsolute(relative)) {
-    return { success: false, error: "file_path escapes the skill directory" };
   }
   return {
     success: true,
@@ -96,7 +99,7 @@ export async function readAvailableSkill(
         [skill.name],
       )
     ).get(skill.name.toLowerCase()) ?? [];
-  if (!params.filePath) {
+  if (params.filePath === undefined) {
     try {
       const resolved = await resolveConfinedFile(skillDir, skill.location);
       if (!resolved)
@@ -139,6 +142,7 @@ export async function readAvailableSkill(
     const resolved = await resolveConfinedFile(
       skillDir,
       validation.resolvedPath,
+      isSupportFileSegment,
     );
     if (!resolved)
       throw new Error(
