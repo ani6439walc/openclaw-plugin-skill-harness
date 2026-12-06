@@ -203,8 +203,11 @@ function createReviewToolCapability(params: ReviewToolRunParams) {
     assertActive,
     async readSkill(name, filePath, fallback) {
       return track(async () => {
-        let reason = filePath ? "support-file" : "relation-review-unavailable";
-        if (!filePath && params.relationContext) {
+        let reason =
+          filePath !== undefined
+            ? "support-file"
+            : "relation-review-unavailable";
+        if (filePath === undefined && params.relationContext) {
           const admitted = await params.relationContext.admitSkill(name);
           assertActive();
           if (admitted.status === "eligible") {

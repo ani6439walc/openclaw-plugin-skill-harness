@@ -74,7 +74,7 @@ export interface SkillReadParams extends SkillResolutionParams {
 
 export type LinkedSkillFiles = Partial<
   Record<
-    "references" | "templates" | "scripts" | "assets" | "examples",
+    "references" | "templates" | "scripts" | "assets" | "examples" | "other",
     string[]
   >
 >;

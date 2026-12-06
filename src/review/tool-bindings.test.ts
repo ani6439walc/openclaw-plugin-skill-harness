@@ -82,6 +82,15 @@ it("serves exactly the admitted snapshot and marks inspection separately from ad
     relation_review: { eligible: true, skill_id: "source:writer" },
   });
   expect(fallback).not.toHaveBeenCalled();
+  fallback.mockResolvedValue({
+    success: false,
+    error: "file_path cannot be blank",
+  });
+  expect(await capability.readSkill("writer", "", fallback)).toMatchObject({
+    success: false,
+    relation_review: { eligible: false, reason: "support-file" },
+  });
+  expect(context.admitSkill).toHaveBeenCalledTimes(1);
   await run.close();
   await expect(
     capability.readSkill("writer", undefined, fallback),
