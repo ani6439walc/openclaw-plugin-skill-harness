@@ -36,8 +36,6 @@ type BaseReviewFinding = {
   dedupeKey: string;
   summary: string;
   evidence: string[];
-  correctionGoal: string;
-  suggestedChange: string;
 };
 
 export interface RelationEvidenceReference {

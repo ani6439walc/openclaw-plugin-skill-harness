@@ -1,4 +1,3 @@
-import { StatsAggregator } from "../stats/aggregator.js";
 import { createHash } from "node:crypto";
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import {
@@ -181,7 +180,7 @@ describe("SessionTracker", () => {
     }
   });
 
-  it("preserves relation provenance from persisted sessions into statistics", async () => {
+  it("preserves relation provenance in persisted sessions", async () => {
     await persistSessionFixture(tracker, "related-session", {
       agentId: "agent-a",
       current: {
@@ -247,15 +246,75 @@ describe("SessionTracker", () => {
       verification_status: "unverified",
     });
     expect(fs.readFileSync(legacyFile, "utf8")).toBe(legacyRaw);
+  });
+
+  it("buffers sanitized tool calls until settlement and ignores an empty append", async () => {
+    const sessionId = "buffered";
+    const turnKey = await persistSessionFixture(tracker, sessionId, {
+      current: { input: "fixture" },
+    });
+    const file = sessionsPath(sessionId + ".json", tempDir);
+    const before = fs.readFileSync(file, "utf8");
+    await expect(
+      tracker.mergeTurnAndPersist({
+        sessionId,
+        expectedTurnKey: turnKey,
+        bufferToolCalls: true,
+        data: {
+          toolCalls: [
+            {
+              toolCallId: "call",
+              name: "read",
+              params: {
+                path: "x".repeat(700),
+                api_token: "synthetic-fixture",
+                arbitrary: "excluded",
+              },
+            },
+          ],
+        },
+      }),
+    ).resolves.toBe("applied");
+    expect(fs.readFileSync(file, "utf8")).toBe(before);
+    await tracker.mergeTurnAndPersist({
+      sessionId,
+      expectedTurnKey: turnKey,
+      bufferToolCalls: true,
+      data: { toolCalls: [] },
+    });
+    expect(tracker.getCurrentState(sessionId)?.toolCalls).toHaveLength(1);
+    await tracker.finalizeTurnFromAgentEnd({
+      sessionId,
+      expectedTurnKey: turnKey,
+      endedAt: new Date().toISOString(),
+    });
     expect(
-      StatsAggregator.create(tempDir).record("related-session", saved.current),
-    ).toBe(true);
-    const stats = JSON.parse(
-      fs.readFileSync(path.join(tempDir, "stats.json"), "utf8"),
-    );
-    expect(stats.skillDiscovery.pool.injectedSkills).toBe(1);
-    expect(stats.skillDiscovery.qmdSearch.injectedSkills).toBe(0);
-    expect(stats.skillDiscovery.qmdSearch.semanticScore.count).toBe(0);
+      JSON.parse(fs.readFileSync(file, "utf8")).current.toolCalls[0].params,
+    ).toEqual({ path: "x".repeat(500) });
+    expect(fs.statSync(file).mode & 0o777).toBe(0o600);
+  });
+
+  it("retains sixteen completed history turns without evicting an unsettled predecessor", async () => {
+    const sessionId = "bounded-history";
+    const pending = await persistSessionFixture(tracker, sessionId, {
+      current: { input: "pending" },
+    });
+    for (let index = 0; index < 19; index++) {
+      await persistSessionFixture(tracker, sessionId, {
+        current: {
+          input: String(index),
+          timestamps: { end: new Date().toISOString() },
+        },
+      });
+    }
+    const history = tracker.listRetainedSessions()[0].history!;
+    expect(
+      history.filter((turn) => turn.timestamps?.end).map((turn) => turn.input),
+    ).toEqual(Array.from({ length: 16 }, (_, i) => String(i + 2)));
+    expect(
+      tracker.getTurnState(sessionId, pending)?.timestamps?.end,
+    ).toBeUndefined();
+    expect(history[0].turnKey).toBe(pending);
   });
 
   describe("create", () => {
@@ -267,15 +326,6 @@ describe("SessionTracker", () => {
 
       expect(tracker.getAgentId("agent-session")).toBe("agent-a");
       expect(tracker.getAgentId("missing-session")).toBeUndefined();
-    });
-
-    it("should return a shared instance for the same plugin root", () => {
-      const tracker1 = SessionTracker.create(tempDir);
-      const tracker2 = SessionTracker.create(tempDir);
-
-      expect(tracker1).toBeInstanceOf(SessionTracker);
-      expect(tracker2).toBeInstanceOf(SessionTracker);
-      expect(tracker1).toBe(tracker2);
     });
 
     it("should return different instances for different plugin roots", () => {
@@ -292,32 +342,6 @@ describe("SessionTracker", () => {
       } finally {
         fs.rmSync(otherDir, { recursive: true, force: true });
       }
-    });
-
-    it("should share in-memory state across repeated creates for the same plugin root", async () => {
-      const tracker1 = SessionTracker.create(tempDir);
-      const tracker2 = SessionTracker.create(tempDir);
-
-      await persistSessionFixture(tracker1, "shared-session", {
-        sessionKey: "agent:main:direct:123",
-        current: {
-          input: "first turn",
-          intent: {
-            result: {
-              intent: "chat",
-              reason: "test",
-              confidence: 0.9,
-            },
-          },
-          timestamps: { start: "2026-07-07T11:00:00.000Z" },
-        },
-      });
-
-      expect(
-        tracker2.resolveCurrentSessionId({
-          sessionKey: "agent:main:direct:123",
-        }),
-      ).toBe("shared-session");
     });
 
     it("should create tracker with correct plugin root", () => {
@@ -831,7 +855,7 @@ describe("SessionTracker", () => {
         current: {
           intent: {},
           toolCalls: [
-            { name: "tool1", params: { key: "value1" }, durationMs: 100 },
+            { name: "tool1", params: { name: "value1" }, durationMs: 100 },
           ],
         },
       });
@@ -842,7 +866,7 @@ describe("SessionTracker", () => {
           data: {
             intent: {},
             toolCalls: [
-              { name: "tool2", params: { key: "value2" }, durationMs: 200 },
+              { name: "tool2", params: { name: "value2" }, durationMs: 200 },
             ],
           },
           maxWaitMs: 0,
@@ -1186,7 +1210,7 @@ describe("SessionTracker", () => {
             toolCalls: [
               {
                 name: "tool1",
-                params: { key: "value1" },
+                params: { name: "value1" },
                 durationMs: 100,
               },
             ],
@@ -1200,7 +1224,7 @@ describe("SessionTracker", () => {
       );
       let parsed = JSON.parse(content);
       expect(parsed.current.toolCalls).toEqual([
-        { name: "tool1", params: { key: "value1" }, durationMs: 100 },
+        { name: "tool1", params: { name: "value1" }, durationMs: 100 },
       ]);
 
       await expect(
@@ -1212,7 +1236,7 @@ describe("SessionTracker", () => {
             toolCalls: [
               {
                 name: "tool2",
-                params: { key: "value2" },
+                params: { name: "value2" },
                 durationMs: 200,
               },
             ],
@@ -1227,8 +1251,8 @@ describe("SessionTracker", () => {
       );
       parsed = JSON.parse(content);
       expect(parsed.current.toolCalls).toEqual([
-        { name: "tool1", params: { key: "value1" }, durationMs: 100 },
-        { name: "tool2", params: { key: "value2" }, durationMs: 200 },
+        { name: "tool1", params: { name: "value1" }, durationMs: 100 },
+        { name: "tool2", params: { name: "value2" }, durationMs: 200 },
       ]);
     });
 
@@ -1287,7 +1311,7 @@ describe("SessionTracker", () => {
       ).toBe(false);
     });
 
-    it("should keep session data in memory when preserving its persisted JSON file", async () => {
+    it("releases memory while preserving the persisted JSON file", async () => {
       await persistSessionFixture(tracker, "preserve-test", {
         current: {
           intent: {
@@ -1302,7 +1326,7 @@ describe("SessionTracker", () => {
 
       tracker.cleanup("preserve-test", { deleteFile: false });
 
-      expect(tracker.hasIntentData("preserve-test")).toBe(true);
+      expect(tracker.hasIntentData("preserve-test")).toBe(false);
       expect(
         fs.existsSync(path.join(tempDir, "sessions", "preserve-test.json")),
       ).toBe(true);
@@ -1396,7 +1420,7 @@ describe("SessionTracker", () => {
       },
     );
 
-    it("should delete expired main and embedded-agent session files only", async () => {
+    it("deletes expired plugin session JSON and preserves embedded-agent files", async () => {
       const nowMs = Date.UTC(2026, 5, 11);
       const dayMs = 24 * 60 * 60 * 1000;
       const sessionsDir = path.join(tempDir, "sessions");
@@ -1526,7 +1550,7 @@ describe("SessionTracker", () => {
         new Date(nowMs - 15 * dayMs),
       );
 
-      expect(tracker.cleanupExpired(nowMs)).toBe(5);
+      expect(tracker.cleanupExpired(nowMs)).toBe(1);
 
       expect(fs.existsSync(expiredFile)).toBe(false);
       expect(tracker.hasIntentData("expired")).toBe(false);
@@ -1534,14 +1558,14 @@ describe("SessionTracker", () => {
       expect(fs.existsSync(freshFile)).toBe(true);
       expect(fs.existsSync(ignoredFile)).toBe(true);
       expect(fs.existsSync(nestedFile)).toBe(true);
-      expect(fs.existsSync(expiredAgentSession)).toBe(false);
+      expect(fs.existsSync(expiredAgentSession)).toBe(true);
       expect(fs.existsSync(boundaryAgentSession)).toBe(true);
       expect(fs.existsSync(freshAgentSession)).toBe(true);
-      expect(fs.existsSync(expiredAgentTrajectory)).toBe(false);
-      expect(fs.existsSync(expiredAgentTrajectoryPath)).toBe(false);
+      expect(fs.existsSync(expiredAgentTrajectory)).toBe(true);
+      expect(fs.existsSync(expiredAgentTrajectoryPath)).toBe(true);
       expect(fs.existsSync(freshAgentTrajectory)).toBe(true);
       expect(fs.existsSync(ignoredAgentFile)).toBe(true);
-      expect(fs.existsSync(expiredOtherAgentSession)).toBe(false);
+      expect(fs.existsSync(expiredOtherAgentSession)).toBe(true);
     });
 
     it("should safely sweep when the sessions directory is missing", () => {
@@ -1744,7 +1768,7 @@ describe("SessionTracker", () => {
       );
       const parsed = JSON.parse(content);
 
-      expect(parsed.current.toolCalls).toEqual([]);
+      expect(parsed.current.toolCalls).toBeUndefined();
     });
 
     it("should handle undefined optional fields", async () => {

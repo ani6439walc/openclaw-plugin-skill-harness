@@ -1,4 +1,4 @@
-import type { OpenClawConfig } from "../api.js";
+import type { OpenClawConfig } from "./api.js";
 import { isRecord } from "./guards.js";
 
 export const TURN_CONTEXT_MODES = ["hook", "context-engine", "auto"] as const;

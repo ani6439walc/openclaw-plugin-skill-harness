@@ -7,9 +7,6 @@ import {
   readSkillIdentity,
   relationGraphPath,
   resolveRelationGraph,
-  publishRelationSnapshot,
-  destinationGraphDigest,
-  registryDigest,
 } from "./relation-graph.js";
 
 let root: string;
@@ -140,64 +137,6 @@ it("retains stable edges after an explicit root relocation without old absolute 
   expect(raw).not.toContain(root);
 });
 
-it("publishes complete snapshots including isolated nodes and rejects a changed destination", async () => {
-  const { identities, registry } = await fixture();
-  const nodes = identities.map((identity) => identity!);
-  const relations = [
-    { from: nodes[0], to: nodes[1], type: "related" as const, reason: "a-b" },
-  ];
-  const options = {
-    expectedGraphDigest: null,
-    expectedSourcesDigest: registryDigest(registry),
-    assertSourceCurrent: async () => {},
-  };
-  const published = await publishRelationSnapshot(
-    root,
-    nodes,
-    relations,
-    options,
-  );
-  expect(published).toMatchObject({ nodes: 3, relations: 1 });
-  const before = await fs.readFile(relationGraphPath(root), "utf8");
-  await expect(
-    publishRelationSnapshot(root, nodes, [], options),
-  ).rejects.toThrow("stale-destination");
-  expect(await fs.readFile(relationGraphPath(root), "utf8")).toBe(before);
-  const digest = await destinationGraphDigest(root);
-  const next = await publishRelationSnapshot(root, nodes, [], {
-    ...options,
-    expectedGraphDigest: digest,
-  });
-  expect(
-    await fs.readFile(path.join(next.backupPath!, "graph.jsonl"), "utf8"),
-  ).toBe(before);
-  expect(
-    await fs.readFile(path.join(next.backupPath!, "sources.json"), "utf8"),
-  ).toContain("github:example/skills");
-});
-
-it("checks the registry and source inside the snapshot publication lock", async () => {
-  const { identities, registry } = await fixture();
-  const nodes = identities.map((identity) => identity!);
-  const options = {
-    expectedGraphDigest: null,
-    expectedSourcesDigest: registryDigest(registry),
-    assertSourceCurrent: async () => {
-      throw new Error("source-changed");
-    },
-  };
-  await expect(
-    publishRelationSnapshot(root, nodes, [], options),
-  ).rejects.toThrow("source-changed");
-  await expect(fs.stat(relationGraphPath(root))).rejects.toThrow();
-  registry.sources[0].label = "changed registry";
-  writeJsonAtomic(path.join(root, "skill-relations/sources.json"), registry);
-  await expect(
-    publishRelationSnapshot(root, nodes, [], options),
-  ).rejects.toThrow("stale-registry");
-  await expect(fs.stat(relationGraphPath(root))).rejects.toThrow();
-});
-
 it("requires explicit snapshot migration instead of mixing legacy and stable writers", async () => {
   const { skills, identities } = await fixture();
   const legacy = await Promise.all(
@@ -228,28 +167,4 @@ it("requires explicit snapshot migration instead of mixing legacy and stable wri
     "legacy-writer-on-stable-graph",
   );
   expect(await fs.readFile(relationGraphPath(root), "utf8")).toBe(newBytes);
-});
-
-it("rejects a symlinked managed graph directory without changing its target permissions", async () => {
-  const { identities, registry } = await fixture();
-  const aliasRoot = path.join(root, "alias-data");
-  const target = path.join(root, "external-directory");
-  await fs.mkdir(aliasRoot);
-  await fs.mkdir(target, { mode: 0o755 });
-  await fs.chmod(target, 0o755);
-  await fs.symlink(target, path.join(aliasRoot, "skill-relations"));
-  await expect(
-    publishRelationSnapshot(
-      aliasRoot,
-      identities.map((identity) => identity!),
-      [],
-      {
-        expectedGraphDigest: null,
-        expectedSourcesDigest: registryDigest(registry),
-        assertSourceCurrent: async () => {},
-      },
-    ),
-  ).rejects.toThrow("invalid-graph-directory");
-  expect((await fs.stat(target)).mode & 0o777).toBe(0o755);
-  expect(await fs.readdir(target)).toEqual([]);
 });

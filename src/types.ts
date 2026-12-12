@@ -32,11 +32,7 @@ export type QmdEmbeddingConfig = QmdEndpointConfig & {
 export type ResolvedRoutingScopeConfig = {
   agents: string[];
   chatTypes: string[];
-  allowedChatIds: string[];
-  deniedChatIds: string[];
 };
-
-export type ResolvedScopeConfig = ResolvedRoutingScopeConfig;
 
 export type ResolvedSkillCandidateSearchConfig = {
   limit: number;
@@ -55,16 +51,12 @@ export type ResolvedRoutingSkillsConfig = {
   rerank: { relevanceThreshold: number; relatedRelevanceThreshold: number };
 };
 
-export type ResolvedSkillCandidatesConfig = ResolvedRoutingSkillsConfig;
-
 export type RoutingLlmResult = {
   relationDecisions?: import("./skills/related.js").RelationDecision[];
   skills: string[];
   confidence: number;
   reason: string;
 };
-
-export type SkillRerankerResult = RoutingLlmResult;
 
 export type ContextWindow = {
   user: { turns: number; chars: number };
@@ -131,7 +123,6 @@ export type ResolvedQmdConfig = {
 
 export type ResolvedSkillHarnessPluginConfig = {
   qmd: ResolvedQmdConfig;
-  decisionModel?: QmdEndpointConfig;
   skills: ResolvedSkillsConfig;
   routing: ResolvedRoutingConfig;
   review: ResolvedReviewConfig;

@@ -15,7 +15,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { QMDStore } from "@wei840222/qmd";
-import { resetApiLogger, setApiLogger } from "../../api.js";
+import { resetApiLogger, setApiLogger } from "../api.js";
 import { createSkillIndexGc } from "./skill-index-gc.js";
 import type { AvailableSkill } from "../skills/types.js";
 import type { ResolvedQmdConfig } from "../types.js";
@@ -601,23 +601,21 @@ describe("createSkillQmdIndex", () => {
 
   it("keeps a stable fingerprint across skill content changes", () => {
     const first = skillIndexFingerprint({
-      sourceRoots: ["/skills/b", "/skills/a", "/skills/a"],
       embeddingModel: "openai/text-embedding-3-small",
       embeddingDimension: 1536,
     });
     const same = skillIndexFingerprint({
-      sourceRoots: ["/skills/a", "/skills/b"],
       embeddingModel: "bifrost/text-embedding-3-small",
       embeddingDimension: 1536,
     });
-    const otherRoot = skillIndexFingerprint({
-      sourceRoots: ["/skills/a"],
+    const conflictGroup = skillIndexFingerprint({
+      group: 1,
       embeddingModel: "text-embedding-3-small",
       embeddingDimension: 1536,
     });
 
     expect(same).toBe(first);
-    expect(otherRoot).not.toBe(first);
+    expect(conflictGroup).not.toBe(first);
   });
 
   it("shares one store and filters results by each agent's allowed skills", async () => {
@@ -673,13 +671,128 @@ describe("createSkillQmdIndex", () => {
     await index.close();
   });
 
+  it("shares linked sources and isolates different winners of the same name", async () => {
+    const root = await mkdtemp(
+      path.join(tmpdir(), "skill-harness-qmd-conflict-"),
+    );
+    roots.push(root);
+    const common = await createSkillFixture({
+      name: "shared",
+      description: "Common identity",
+      body: "Common body",
+    });
+    const override = await createSkillFixture({
+      name: "shared",
+      description: "Private identity",
+      body: "Private body",
+    });
+    const disjoint = await createSkillFixture({
+      name: "unrelated",
+      description: "Other name",
+      body: "Other body",
+    });
+    const alias = path.join(root, "linked");
+    await symlink(path.dirname(common.location), alias, "dir");
+    const createStore: Parameters<
+      typeof createSkillQmdIndex
+    >[0]["createStore"] = async ({ dbPath }) => {
+      await writeFile(dbPath, "fixture store");
+      return createStoreDouble({});
+    };
+    const openIndex = () =>
+      createSkillQmdIndex({
+        dataRoot: root,
+        config: () => qmdConfig,
+        createStore,
+      });
+    const index = openIndex();
+    try {
+      scheduleSkills(index, "main", [common, disjoint], ["/workshop/main"]);
+      await waitFor(
+        () => index.getStatus("main") === "ready",
+        "original mapping missing",
+      );
+      scheduleSkills(
+        index,
+        "workshop",
+        [{ ...common, location: path.join(alias, "SKILL.md") }],
+        ["/workshop/workshop"],
+      );
+      await waitFor(
+        () =>
+          index.getStatus("main") === "ready" &&
+          index.getStatus("workshop") === "ready",
+        "shared mapping missing",
+      );
+      scheduleSkills(index, "private", [override], ["/workshop/private"]);
+      await waitFor(
+        () => index.getStatus("private") === "ready",
+        "conflicting mapping missing",
+      );
+      const catalog = path.join(root, "qmd/skills");
+      const mapping = async (agent: string) =>
+        JSON.parse(
+          await readFile(path.join(catalog, "agents", agent + ".json"), "utf8"),
+        );
+      const [main, workshop, isolated] = await Promise.all([
+        mapping("main"),
+        mapping("workshop"),
+        mapping("private"),
+      ]);
+      expect(workshop.fingerprint).toBe(main.fingerprint);
+      expect(workshop.allowedSkillNames).toEqual(["shared"]);
+      expect(isolated.fingerprint).not.toBe(main.fingerprint);
+      const body = (fingerprint: string) =>
+        readFile(
+          path.join(
+            catalog,
+            "indexes",
+            fingerprint,
+            "docs/body/shared/SKILL.md",
+          ),
+          "utf8",
+        );
+      expect(await body(main.fingerprint)).toBe("Common body\n");
+      expect(await body(isolated.fingerprint)).toBe("Private body\n");
+      await index.close();
+
+      const restarted = openIndex();
+      try {
+        scheduleSkills(restarted, "main", [override], ["/workshop/main"]);
+        await vi.waitFor(async () => {
+          expect((await mapping("main")).fingerprint).toBe(
+            isolated.fingerprint,
+          );
+        });
+
+        const third = await createSkillFixture({
+          name: "shared",
+          description: "Third identity",
+          body: "Third body",
+        });
+        scheduleSkills(restarted, "new", [third], ["/workshop/new"]);
+        await waitFor(
+          () => restarted.getStatus("new") === "ready",
+          "new mapping missing",
+        );
+        expect((await mapping("new")).fingerprint).not.toBe(
+          workshop.fingerprint,
+        );
+        expect(await body(workshop.fingerprint)).toBe("Common body\n");
+      } finally {
+        await restarted.close();
+      }
+    } finally {
+      await index.close();
+    }
+  });
+
   it("restores persisted allowed skills before the first scheduled refresh", async () => {
     const root = await mkdtemp(
       path.join(tmpdir(), "skill-harness-qmd-skills-"),
     );
     roots.push(root);
     const fingerprint = skillIndexFingerprint({
-      sourceRoots: ["/shared-skills"],
       embeddingModel: qmdConfig.embedding.model,
       embeddingDimension: qmdConfig.embedding.dimension,
     });
@@ -2031,6 +2144,7 @@ describe("qmd skill connection lifecycle", () => {
       );
       const pending = deferred<{}>();
       update.mockReturnValueOnce(pending.promise);
+      await writeFile(fixture.skill.location, "Updated refresh fixture");
       scheduleSkills(fixture.index, "main", [fixture.skill]);
       await waitFor(
         () => update.mock.calls.length === 2,

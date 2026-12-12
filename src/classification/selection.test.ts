@@ -1,6 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import type { OpenClawPluginApi } from "../../api.js";
-import type { TypeSafeClient } from "@typesafe-ai/sdk";
+import type { OpenClawPluginApi } from "../api.js";
 import { resolveConfig } from "../config.js";
 import { runJevUnifiedRouting } from "./jev-client.js";
 
@@ -13,10 +12,8 @@ describe("unified host selection", () => {
         answers: { skill_review: { type: "boolean", probabilityTrue: 0.9 } },
       },
     });
-    const systemOne = vi.fn();
     return {
       evaluate,
-      systemOne,
       params: {
         api: {
           config: { agents: { defaults: { decisionModel: "typesafe/host" } } },
@@ -32,7 +29,6 @@ describe("unified host selection", () => {
             description: "Review changes",
           },
         ],
-        client: { systemOne } as unknown as TypeSafeClient,
       },
     };
   }
@@ -55,7 +51,6 @@ describe("unified host selection", () => {
       },
     ]);
     expect(batch.state).not.toHaveProperty("experience_candidates");
-    expect(f.systemOne).not.toHaveBeenCalled();
   });
 
   it("does not call either model for an empty pool", async () => {
@@ -64,7 +59,6 @@ describe("unified host selection", () => {
       await runJevUnifiedRouting({ ...f.params, candidateSkills: [] }),
     ).toMatchObject({ skills: [], confidence: 0 });
     expect(f.evaluate).not.toHaveBeenCalled();
-    expect(f.systemOne).not.toHaveBeenCalled();
   });
 
   it("rejects the complete host batch for missing, unexpected or invalid answers", async () => {
@@ -83,7 +77,6 @@ describe("unified host selection", () => {
       });
       expect(await runJevUnifiedRouting(f.params)).toBeUndefined();
       expect(f.evaluate).toHaveBeenCalledOnce();
-      expect(f.systemOne).not.toHaveBeenCalled();
     }
   });
 });

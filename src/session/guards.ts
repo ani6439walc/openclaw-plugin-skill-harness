@@ -1,6 +1,6 @@
 import { formatErrorDiagnostic } from "../error-diagnostics.js";
-import type { OpenClawPluginApi } from "../../api.js";
-import { logger } from "../../api.js";
+import type { OpenClawPluginApi } from "../api.js";
+import { logger } from "../api.js";
 import type { ResolvedSkillHarnessPluginConfig } from "../types.js";
 
 export function isEnabledForAgent(
@@ -104,32 +104,6 @@ export function isAllowedChatType(
   const chatType = resolveChatType(ctx);
   if (!chatType) return false;
   return config.routing.scope.chatTypes.includes(chatType);
-}
-
-export function isAllowedChatId(
-  config: ResolvedSkillHarnessPluginConfig,
-  ctx: { sessionKey?: string; messageProvider?: string },
-): boolean {
-  const provider = (ctx.messageProvider ?? "").trim().toLowerCase();
-  const normalizedSessionKey = (ctx.sessionKey ?? "").trim().toLowerCase();
-  const chatIdParts: string[] = [];
-  if (provider) chatIdParts.push(provider);
-
-  const parts = normalizedSessionKey.split(":");
-  if (parts.length >= 4 && parts[0] === "agent" && parts[2]) {
-    const peerId = parts.slice(2).join(":");
-    chatIdParts.push(peerId);
-  }
-
-  if (chatIdParts.length === 0) return true;
-  const chatId = chatIdParts.join(":");
-  if (
-    config.routing.scope.allowedChatIds.length > 0 &&
-    !config.routing.scope.allowedChatIds.includes(chatId)
-  )
-    return false;
-  if (config.routing.scope.deniedChatIds.includes(chatId)) return false;
-  return true;
 }
 
 export function resolveStatusUpdateAgentId(ctx: {

@@ -3,10 +3,9 @@ import {
   getReviewToolBinding,
   type ReviewToolRegistry,
 } from "../review/tool-bindings.js";
-import type { OpenClawPluginApi } from "../../api.js";
+import type { OpenClawPluginApi } from "../api.js";
 import { listAvailableSkills } from "./indexer.js";
 import { readAvailableSkill } from "./files.js";
-import { recordSkillUsageToStateDb } from "./state-usage.js";
 import { relatedSkillsBySkillName } from "./related.js";
 import { skillSourcePriority } from "./types.js";
 import type { SkillQmdIndex } from "../qmd/skill-index.js";
@@ -39,7 +38,7 @@ function jsonToolResult(data: unknown) {
   return {
     content: [{ type: "text" as const, text }],
     // Code Mode projects details instead of the rendered text.
-    details: JSON.parse(text) as unknown,
+    details: data,
   };
 }
 
@@ -423,6 +422,7 @@ export function registerSkillTools(
                 agentId,
                 name: requiredStringParam(params, "name"),
                 filePath: optionalStringParam(params, "file_path"),
+                nameMatch: options.getSearchConfig?.().nameMatch,
                 bundledSkillsDir: options.bundledSkillsDir,
                 nativeBundledSkillsDir: await options.nativeBundledSkillsDir,
                 sharedRoots: options.getSharedRoots?.(),
@@ -441,14 +441,17 @@ export function registerSkillTools(
             }
             const result = await read();
 
-            if (result.success && result.path) {
-              recordSkillUsageToStateDb({
-                api,
-                agentId,
-                skillFile: result.path,
-                skillName: result.name,
-                skillSource: result.source,
-              });
+            if (result.success && result.file === undefined) {
+              try {
+                api.runtime?.skills?.recordUsed?.({
+                  skillFile: result.path,
+                  skillName: result.name,
+                  skillSource:
+                    result.source === "bundled" ? "bundled" : "workspace",
+                });
+              } catch {
+                // Attribution must not prevent returning the requested skill.
+              }
             }
 
             return jsonToolResult(result);

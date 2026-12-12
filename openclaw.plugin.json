@@ -125,7 +125,7 @@
             "type": "object",
             "additionalProperties": false,
             "required": ["model"],
-            "description": "Optional QMD-only Jev endpoint for search strategy and native reranking. Independent of plugin decisionModel; native QMD environment and expansion fallbacks remain available when omitted.",
+            "description": "Optional QMD-only Jev endpoint for search strategy and native reranking. Native QMD environment and expansion fallbacks remain available when omitted.",
             "properties": {
               "baseUrl": {
                 "type": "string",
@@ -165,48 +165,6 @@
           }
         },
         "required": ["embedding", "expansion"]
-      },
-      "decisionModel": {
-        "type": "object",
-        "additionalProperties": false,
-        "required": ["model"],
-        "description": "Optional TypeSafe endpoint for the routing gate and candidate selection when no host Decision model is selected, and for explicit manual relation classification. Independent of qmd.jev.",
-        "properties": {
-          "baseUrl": {
-            "type": "string",
-            "description": "Optional base URL for TypeSafe Jev. If omitted, resolved from the OpenClaw provider prefix in model or TYPESAFE_BASE_URL."
-          },
-          "model": {
-            "type": "string",
-            "description": "TypeSafe Jev model name or OpenClaw 'provider/model' reference (e.g. 'typesafe/jev-latest' or 'openrouter/typesafe/jev-latest').",
-            "minLength": 1,
-            "pattern": "\\S"
-          },
-          "apiKey": {
-            "description": "Optional API key or SecretRef object for TypeSafe Jev. If omitted, resolved from the OpenClaw provider, TYPESAFE_API_KEY, or environment.",
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["id"],
-                "properties": {
-                  "source": {
-                    "type": "string"
-                  },
-                  "provider": {
-                    "type": "string"
-                  },
-                  "id": {
-                    "type": "string"
-                  }
-                }
-              }
-            ]
-          }
-        }
       },
       "skills": {
         "type": "object",
@@ -411,22 +369,6 @@
                 },
                 "description": "Which chat types are eligible for dynamic routing.",
                 "default": ["direct"]
-              },
-              "allowedChatIds": {
-                "type": "array",
-                "items": {
-                  "type": "string"
-                },
-                "description": "Allow-list of chat IDs for dynamic routing.",
-                "default": []
-              },
-              "deniedChatIds": {
-                "type": "array",
-                "items": {
-                  "type": "string"
-                },
-                "description": "Deny-list of chat IDs for dynamic routing.",
-                "default": []
               }
             },
             "default": {}

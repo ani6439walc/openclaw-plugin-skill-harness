@@ -1,4 +1,4 @@
-import type { OpenClawPluginApi } from "../api.js";
+import type { OpenClawPluginApi } from "./api.js";
 import { isRecord } from "./guards.js";
 
 export type BackgroundRunner = NonNullable<

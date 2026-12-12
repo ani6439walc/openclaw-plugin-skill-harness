@@ -665,7 +665,7 @@ export function validateRelationReviewFindings(
       ...(finding.operation !== "delete"
         ? { type: finding.relationType, reason: finding.reason }
         : {}),
-      rationale: finding.correctionGoal,
+      rationale: finding.summary,
       evidence,
     };
   });

@@ -1,6 +1,6 @@
 import { safeErrorClassification } from "../error-diagnostics.js";
 import { emitAgentEvent as emitHostAgentEvent } from "openclaw/plugin-sdk/agent-harness-runtime";
-import { logger } from "../../api.js";
+import { logger } from "../api.js";
 import type { DecisionFallbackReason } from "../classification/selection-runtime.js";
 import { roundToDecimals } from "../normalize.js";
 import type { PluginHookAgentContext } from "./types.js";
@@ -120,12 +120,13 @@ export function emitPipelineEvent(
       delete rawData.confidence;
     }
 
-    emitHostAgentEvent({
+    const emitted = emitHostAgentEvent({
       runId,
       sessionKey,
       stream: SKILL_HARNESS_EVENT_STREAM,
       data: cleanPipelineEventData(rawData),
     });
+    void Promise.resolve(emitted).catch(() => {});
   } catch (err) {
     logger.warn(
       `failed to emit skill-harness pipeline event ${JSON.stringify({ phase, state, ...safeErrorClassification(err) })}`,

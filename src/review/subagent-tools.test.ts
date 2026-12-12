@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
-import type { OpenClawPluginApi } from "../../api.js";
+import type { OpenClawPluginApi } from "../api.js";
 import { resolveConfig } from "../config.js";
 import { registerSkillTools } from "../skills/tools.js";
 import { registerRelationSource } from "../skills/relation-sources.js";
@@ -168,8 +168,7 @@ async function fixture(
                 dedupeKey: "compose",
                 summary: "Compose skills",
                 evidence: ["Both endpoints describe composition"],
-                correctionGoal: "Record documented composition",
-                suggestedChange: "Create relationship",
+
                 relationEvidence: [a, b].map((skill) => ({
                   skillId: skill.identity.id,
                   filePath: "SKILL.md",

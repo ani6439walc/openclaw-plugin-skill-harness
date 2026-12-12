@@ -49,15 +49,8 @@ export interface AvailableSkill {
   source?: SkillSource;
 }
 
-export interface SkillInventoryItem {
-  name: string;
-  source: SkillSource;
-  winnerFingerprint: string;
-  fingerprint: string;
-}
-
 export interface SkillResolutionParams {
-  api: import("../../api.js").OpenClawPluginApi;
+  api: import("../api.js").OpenClawPluginApi;
   agentId: string;
   bundledSkillsDir?: string;
   nativeBundledSkillsDir?: string;
@@ -70,6 +63,7 @@ export interface SkillResolutionParams {
 export interface SkillReadParams extends SkillResolutionParams {
   name: string;
   filePath?: string;
+  nameMatch?: import("./name-index.js").NameMatchOptions;
 }
 
 export type LinkedSkillFiles = Partial<
@@ -85,10 +79,10 @@ export type SkillReadResult =
       name: string;
       description?: string;
       content: string;
-      path?: string;
+      file?: never;
+      path: string;
       skill_dir?: string;
       linked_files?: LinkedSkillFiles;
-      usage_hint?: string | null;
       usage_stats: SkillUsageStats;
       related_skills: RelatedSkillResult[];
       source?: SkillSource;
@@ -101,14 +95,11 @@ export type SkillReadResult =
       content: string;
       file_type: string;
       related_skills: RelatedSkillResult[];
-      is_binary?: boolean;
-      path?: string;
-      source?: SkillSource;
     }
   | {
       success: false;
       error: string;
       hint?: string;
-      available_skills?: string[];
+      suggested_skills?: string[];
       available_files?: LinkedSkillFiles;
     };

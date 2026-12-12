@@ -5,7 +5,7 @@ import * as path from "node:path";
 import { IntentReviewLogWriter } from "./log-writer.js";
 import { parseReviewLog } from "./log.js";
 import type { SkillRelationReviewFinding } from "./types.js";
-import { logger } from "../../api.js";
+import { logger } from "../api.js";
 
 describe("IntentReviewLogWriter", () => {
   let root: string;
@@ -52,8 +52,6 @@ describe("IntentReviewLogWriter", () => {
     dedupeKey: "relation",
     summary: "Connect the complementary procedures",
     evidence: ["Both skill documents were read"],
-    correctionGoal: "Preserve a useful handoff",
-    suggestedChange: "Create this relation",
   };
 
   it("persists inspection results without claiming publication and advances cursors once", async () => {
@@ -219,7 +217,7 @@ describe("IntentReviewLogWriter", () => {
     expect(await writer.record("new", source, [])).toBe(false);
     expect(fs.readFileSync(file, "utf8")).toBe(prior);
   });
-  it("preserves current skill epochs and does not advance a cursor when preparation skipped", async () => {
+  it("drops retired skill epochs and does not advance a cursor when preparation skipped", async () => {
     const file = path.join(root, "review.json");
     const key = "c".repeat(64);
     const epoch = {
@@ -268,7 +266,7 @@ describe("IntentReviewLogWriter", () => {
       }),
     ).toBe(true);
     const saved = parseReviewLog(JSON.parse(fs.readFileSync(file, "utf8")));
-    expect(saved.reviewedSkillEpochs).toEqual(log.reviewedSkillEpochs);
+    expect(saved).not.toHaveProperty("reviewedSkillEpochs");
     expect(saved.relationInspectionCursors).toBeUndefined();
     expect(saved.processedEvents.skipped?.triggers).toEqual([
       "relation-health-check",

@@ -475,7 +475,7 @@ describe("createSkillQmdIndex real QMD integration", () => {
         "discovery beta switch",
       );
       expect(await search("alphadiscoverymarker")).toEqual([]);
-      expect(modes.filter((mode) => mode === true)).toHaveLength(2);
+      expect(modes.filter((mode) => mode === true)).toHaveLength(1);
       expect(publications).toBe(2);
     } finally {
       await discovery.close();
@@ -614,9 +614,16 @@ describe("createSkillQmdIndex real QMD integration", () => {
     await scheduler.yield();
     index.schedule("lite", { skills: [beta], sourceRoots });
     await waitUntil(
-      () => completedEmbeds === 5,
-      "shared-agent refresh did not finish",
+      async () =>
+        Boolean(
+          await readFile(
+            path.join(dataRoot, "qmd/skills/agents/lite.json"),
+            "utf8",
+          ).catch(() => undefined),
+        ),
+      "shared-agent mapping did not publish",
     );
+    expect(completedEmbeds).toBe(4);
     const mainResults = await index.search({
       agentId: "main",
       query: "alphaversiontwo",
@@ -675,12 +682,9 @@ describe("createSkillQmdIndex real QMD integration", () => {
     ).toHaveLength(documentInputsBeforeRestart);
     const requestsBeforeRefresh = fixture.inputs.length;
     restarted.schedule("main", { skills: [alpha, beta], sourceRoots });
-    await waitUntil(
-      () => restartEmbeds === 1,
-      "restart refresh did not finish",
-    );
-    expect(fixture.inputs).toHaveLength(requestsBeforeRefresh);
     await restarted.close();
+    expect(restartEmbeds).toBe(0);
+    expect(fixture.inputs).toHaveLength(requestsBeforeRefresh);
   }, 30_000);
 
   it("keeps lexical search available while real QMD retries pending embeddings", async () => {
@@ -930,6 +934,8 @@ describe("Voyage SDK upgrade", () => {
     } finally {
       await skillIndex.close();
     }
+    // The old plugin did not persist a published content signature.
+    await rm(path.join(path.dirname(opened!.dbPath), "snapshot.json"));
     expect(fixture.requests.length).toBeGreaterThan(0);
     expect(
       fixture.requests.every(

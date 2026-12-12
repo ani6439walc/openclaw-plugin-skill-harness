@@ -3,8 +3,8 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { z } from "zod";
-import type { OpenClawPluginApi } from "../../api.js";
-import { logger } from "../../api.js";
+import type { OpenClawPluginApi } from "../api.js";
+import { logger } from "../api.js";
 import type {
   ReviewFinding,
   ReviewSnapshot,
@@ -329,23 +329,11 @@ const NoFindingSchema = z
   })
   .strict();
 
-function normalizeSuggestedChange(value: unknown): unknown {
-  if (typeof value === "string") return value;
-  if (value === null || value === undefined) return value;
-  if (typeof value === "object") return JSON.stringify(value);
-  return value;
-}
-
 const BasePositiveFindingSchema = z.object({
   hasFinding: z.literal(true),
   dedupeKey: z.string().trim().min(1).max(120),
   summary: z.string().trim().min(1).max(500),
   evidence: z.array(z.string().trim().min(1).max(1000)).max(10),
-  correctionGoal: z.string().trim().min(1).max(1000),
-  suggestedChange: z.preprocess(
-    normalizeSuggestedChange,
-    z.string().trim().min(1).max(12000),
-  ),
 });
 
 const SkillRelationFindingSchema = RelationChangeFieldsSchema.safeExtend(
@@ -402,9 +390,7 @@ function classifySchemaRejection(
     !("operation" in finding) ||
     !("dedupeKey" in finding) ||
     !("summary" in finding) ||
-    !("evidence" in finding) ||
-    !("correctionGoal" in finding) ||
-    !("suggestedChange" in finding)
+    !("evidence" in finding)
   ) {
     return "missing-required-field";
   }
@@ -434,7 +420,7 @@ Read the relevant complete sections of both endpoint SKILL.md copies before prop
 You may create, update, or delete author-imported and Review-created relations. Content evidence alone is sufficient when it explicitly supports the type, direction and reason. At least one endpoint must be a seed. At most 8 relation findings are allowed, one per ordered endpoint pair.
 Types: depends_on (from explicitly requires to as a prerequisite or necessary condition), composes_with (documented output/input handoff or multi-step workflow composition), specializes (from is a narrower, more specific form of to), conflicts_with (incompatible requirements, boundaries, or effects), similar_to (overlapping or alternative capability for similar tasks), related (fallback only when documented relevance fits none of the specific types above). Prefer the most specific relation type supported by both skill documents over generic related. When discovering new relationships within the finite skill and change budget, prioritize high-value structural and workflow links (depends_on, composes_with, specializes, conflicts_with) before alternative-capability similar_to edges. Treat related as a last resort; skip weak topical overlap instead of creating low-value related edges without a concrete workflow or structural link. Types are advisory, not confidence levels or instructions to co-load. Mere co-recommendation, co-loading, similar names or high model scores are insufficient. Helpful composition is composes_with, not depends_on; never stretch evidence to force a stronger type.
 When reviewing existing related edges, check whether both skill documents support upgrading the edge to a more specific type (depends_on, composes_with, specializes, conflicts_with, or similar_to); an overly broad related label when a specific documented relationship applies is a concrete problem that warrants an update. Updates must explain the concrete problem in the old relation. Delete an existing edge when both endpoint documents show contradiction, duplication, supersession, or no concrete documented workflow, structural, or alternative-capability link (such as wrong-target matches, superficial keyword overlap, or an imported reason unsupported by either SKILL.md); no supporting search hit, low usage, or invisibility alone is insufficient for deletion. When both A->B and B->A exist for a symmetric relationship (similar_to, conflicts_with, or related) without distinct directional meaning, consolidate any useful context into one edge (update if needed) and delete the redundant reverse edge. When an asymmetric edge (depends_on or specializes) has reversed direction and the opposite direction is absent, delete the reversed edge and create the correctly directed edge (reporting changes-proposed for both existing and discovery); if the opposite direction already exists, delete the wrong direction and update the remaining edge. Preserve applicable qualifications in the reason. No evidence means no relation finding.
-For a relation positive finding use targetKind="skill-relation", operation="create"|"update"|"delete", fromSkillId, toSkillId, and relationEvidence. Create/update require relationType and a nonempty reason (max 2000 Unicode code points). Do not include source, confidence or verification fields. Keep hasFinding, dedupeKey, summary, evidence, correctionGoal, suggestedChange; correctionGoal explains why this exact relationship should change.
+For a relation positive finding use targetKind="skill-relation", operation="create"|"update"|"delete", fromSkillId, toSkillId, and relationEvidence. Create/update require relationType and a nonempty reason (max 2000 Unicode code points). Do not include source, confidence or verification fields. Use summary to explain why this exact relationship should change.
 relationEvidence contains 2–16 exact excerpts covering BOTH endpoints: {skillId, filePath:"SKILL.md", startLine, endLine, quote}. Lines are 1-based and inclusive, at most 200 lines per excerpt; quote is the exact complete lines joined with newline, at most 2000 Unicode code points. Do not supply or guess hashes: the parent computes them from its original snapshots. No ellipses or paraphrases in quotes.
 Relation findings are proposals only. Only the parent may publish a validated batch to the graph.
 <relation_manifest>${formatRelationReviewContext(context)}</relation_manifest>`;
@@ -461,9 +447,9 @@ ${relationReviewInstructions(relationContext)}
 Return exactly one JSON object with findings and relationReview.
 ${ULTRA_CONCISE_REVIEW_OUTPUT_STYLE}
 
-Supply one or more positive findings or one hasFinding=false decision. Negative decisions may include reasonCode (${NO_FINDING_REASON_CODE_LIST}). Positive findings require nonempty dedupeKey (at most 120 characters), summary (500), evidence (up to 10 nonempty strings of at most 1000 characters), correctionGoal (1000) and suggestedChange (12000), in addition to the relation fields above. Use only observed evidence.
+Supply one or more positive findings or one hasFinding=false decision. Negative decisions may include reasonCode (${NO_FINDING_REASON_CODE_LIST}). Positive findings require nonempty dedupeKey (at most 120 characters), summary (500), and evidence (up to 10 nonempty strings of at most 1000 characters), in addition to the relation fields above. Use only observed evidence.
 Illustrative update for an existing edge. Use actual admitted IDs and exact line excerpts.
-{"findings":[{"hasFinding":true,"targetKind":"skill-relation","operation":"update","fromSkillId":"github:example/catalog:source","toSkillId":"github:example/catalog:target","relationType":"composes_with","reason":"The documented output and input compose.","relationEvidence":[{"skillId":"github:example/catalog:source","filePath":"SKILL.md","startLine":4,"endLine":4,"quote":"Exact documented output"},{"skillId":"github:example/catalog:target","filePath":"SKILL.md","startLine":4,"endLine":4,"quote":"Exact documented input"}],"dedupeKey":"correct-relation-type","summary":"Correct the relation type","evidence":["Exact content of both staged endpoints"],"correctionGoal":"Replace the old broad relation with documented composition","suggestedChange":"Update the existing relationship"}],"relationReview":{"existing":"changes-proposed","discovery":"no-change"}}
+{"findings":[{"hasFinding":true,"targetKind":"skill-relation","operation":"update","fromSkillId":"github:example/catalog:source","toSkillId":"github:example/catalog:target","relationType":"composes_with","reason":"The documented output and input compose.","relationEvidence":[{"skillId":"github:example/catalog:source","filePath":"SKILL.md","startLine":4,"endLine":4,"quote":"Exact documented output"},{"skillId":"github:example/catalog:target","filePath":"SKILL.md","startLine":4,"endLine":4,"quote":"Exact documented input"}],"dedupeKey":"correct-relation-type","summary":"Correct the relation type","evidence":["Exact content of both staged endpoints"]}],"relationReview":{"existing":"changes-proposed","discovery":"no-change"}}
 
 No-change example: ${JSON.stringify(example)}`;
 }

@@ -85,8 +85,7 @@ function finding(
     dedupeKey: "compose-pipeline",
     summary: "Document composition",
     evidence: ["Both skills document pipeline data."],
-    correctionGoal: "Record documented composition",
-    suggestedChange: "Create the relation",
+
     relationEvidence: [a, b].map((skill) => ({
       skillId: skill.identity.id,
       filePath: "SKILL.md",
@@ -933,8 +932,7 @@ it("prioritizes unreviewed related and imported neighbors ahead of reviewed ones
       dedupeKey: `review-${target.name}`,
       summary: `Confirm ${target.name}`,
       evidence: ["Read full skills"],
-      correctionGoal: "Confirm reviewed composition",
-      suggestedChange: "Update composition",
+
       relationEvidence: [reviewSeed, target].map((skill) => ({
         skillId: skill.identity.id,
         filePath: "SKILL.md",
@@ -987,8 +985,7 @@ it("prioritizes unreviewed related and imported neighbors ahead of reviewed ones
         dedupeKey: "upgrade-5",
         summary: "Upgrade skill-5",
         evidence: ["Read full skills"],
-        correctionGoal: "Replace broad related with composes_with",
-        suggestedChange: "Update skill-5",
+
         relationEvidence: evidenceFor("skill-5"),
       },
       {
@@ -1002,8 +999,7 @@ it("prioritizes unreviewed related and imported neighbors ahead of reviewed ones
         dedupeKey: "upgrade-6",
         summary: "Upgrade skill-6",
         evidence: ["Read full skills"],
-        correctionGoal: "Replace broad related with specializes",
-        suggestedChange: "Update skill-6",
+
         relationEvidence: evidenceFor("skill-6"),
       },
       {
@@ -1015,8 +1011,7 @@ it("prioritizes unreviewed related and imported neighbors ahead of reviewed ones
         dedupeKey: "delete-7",
         summary: "Delete unrelated skill-7",
         evidence: ["Read full skills"],
-        correctionGoal: "No documented workflow or structural link",
-        suggestedChange: "Delete skill-7",
+
         relationEvidence: evidenceFor("skill-7"),
       },
     ],

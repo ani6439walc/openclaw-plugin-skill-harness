@@ -2,7 +2,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { createRequire } from "node:module";
-import type { OpenClawPluginApi } from "../../api.js";
+import type { OpenClawPluginApi } from "../api.js";
 import { resolveStateDirFromApi } from "../file-utils.js";
 import type { SkillRoot, SkillSource } from "./types.js";
 

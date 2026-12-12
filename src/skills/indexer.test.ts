@@ -2,15 +2,14 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
-import { logger, setApiLogger, resetApiLogger } from "../../api.js";
+import { logger, setApiLogger, resetApiLogger } from "../api.js";
 import {
   findAvailableSkill,
   listAvailableSkills,
   resetDuplicateSkillWarningCache,
   resolveAvailableSkills,
-  resolveSkillInventory,
 } from "./indexer.js";
-import type { OpenClawPluginApi } from "../../api.js";
+import type { OpenClawPluginApi } from "../api.js";
 import type { IntentCatalogEntry } from "../types.js";
 
 function writeSkillAt(dir: string, name: string, description: string): void {
@@ -32,7 +31,35 @@ function writeStats(
     "stats.json",
   );
   fs.mkdirSync(path.dirname(statsFile), { recursive: true });
-  fs.writeFileSync(statsFile, JSON.stringify({ schemaVersion: 7, skills }));
+  fs.writeFileSync(
+    statsFile,
+    JSON.stringify({
+      schemaVersion: 7,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      skills: Object.fromEntries(
+        Object.entries(skills).map(([name, totals]) => [
+          name,
+          {
+            intentMatchedTurns: 0,
+            adoptedTurns: 0,
+            ...totals,
+          },
+        ]),
+      ),
+      daily: {
+        [new Date().toISOString().slice(0, 10)]: {
+          skills: Object.fromEntries(
+            Object.entries(skills).map(([name, totals]) => [
+              name,
+              "last7DaysUsage" in totals ? totals.last7DaysUsage : 0,
+            ]),
+          ),
+        },
+      },
+      processedEvents: {},
+    }),
+  );
 }
 
 function createApi(
@@ -50,200 +77,6 @@ function createApi(
 }
 
 describe("skill indexer", () => {
-  it("fingerprints raw skill bytes before UTF-8 decoding", async () => {
-    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "skill-index-"));
-    const workspaceDir = path.join(tmp, "workspace");
-    const stateDir = path.join(tmp, "state");
-    const api = createApi(stateDir, workspaceDir);
-    const skillDir = path.join(workspaceDir, "skills", "raw-bytes");
-    const skillPath = path.join(skillDir, "SKILL.md");
-    const prefix = Buffer.from(
-      "---\nname: raw-bytes\ndescription: Raw bytes.\n---\n\n# Raw bytes\n",
-    );
-    fs.mkdirSync(skillDir, { recursive: true });
-    fs.writeFileSync(skillPath, Buffer.concat([prefix, Buffer.from([0x80])]));
-
-    const first = await resolveSkillInventory({
-      api,
-      agentId: "main",
-      cacheTtlMs: 0,
-    });
-    fs.writeFileSync(skillPath, Buffer.concat([prefix, Buffer.from([0x81])]));
-    const second = await resolveSkillInventory({
-      api,
-      agentId: "main",
-      cacheTtlMs: 0,
-    });
-
-    expect(
-      first?.find((skill) => skill.name === "raw-bytes")?.fingerprint,
-    ).toMatch(/^[a-f0-9]{64}$/);
-    expect(
-      second?.find((skill) => skill.name === "raw-bytes")?.fingerprint,
-    ).not.toBe(first?.find((skill) => skill.name === "raw-bytes")?.fingerprint);
-  });
-
-  it("fingerprints the resolved shared-root winner independently of content", async () => {
-    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "skill-index-"));
-    const workspaceDir = path.join(tmp, "workspace");
-    const stateDir = path.join(tmp, "state");
-    const firstRoot = path.join(tmp, "first");
-    const secondRoot = path.join(tmp, "second");
-    writeSkillAt(path.join(firstRoot, "shared"), "shared", "Same content.");
-    writeSkillAt(path.join(secondRoot, "shared"), "shared", "Same content.");
-
-    const first = await resolveSkillInventory({
-      api: createApi(stateDir, workspaceDir),
-      agentId: "main",
-      bundledSkillsDir: "",
-      sharedRoots: [firstRoot, secondRoot],
-      cacheTtlMs: 0,
-      homeDir: path.join(tmp, "home"),
-    });
-    const second = await resolveSkillInventory({
-      api: createApi(stateDir, workspaceDir),
-      agentId: "main",
-      bundledSkillsDir: "",
-      sharedRoots: [secondRoot, firstRoot],
-      cacheTtlMs: 0,
-      homeDir: path.join(tmp, "home"),
-    });
-
-    const firstShared = first?.find((skill) => skill.name === "shared");
-    const secondShared = second?.find((skill) => skill.name === "shared");
-    expect(firstShared?.source).toBe("shared");
-    expect(firstShared?.fingerprint).toBe(secondShared?.fingerprint);
-    expect(firstShared?.winnerFingerprint).toMatch(/^[a-f0-9]{64}$/);
-    expect(secondShared?.winnerFingerprint).not.toBe(
-      firstShared?.winnerFingerprint,
-    );
-  });
-
-  it("does not resolve an inventory when bundled skill policy is unreadable", async () => {
-    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "skill-index-"));
-    const workspaceDir = path.join(tmp, "workspace");
-    const stateDir = path.join(tmp, "state");
-    writeSkillAt(
-      path.join(workspaceDir, "skills", "visible"),
-      "visible",
-      "Visible skill.",
-    );
-    fs.mkdirSync(stateDir, { recursive: true });
-    fs.writeFileSync(path.join(stateDir, "openclaw.json"), "{ invalid json");
-
-    await expect(
-      resolveSkillInventory({
-        api: createApi(stateDir, workspaceDir),
-        agentId: "main",
-        bundledSkillsDir: "",
-        cacheTtlMs: 0,
-        homeDir: path.join(tmp, "home"),
-      }),
-    ).resolves.toBeUndefined();
-  });
-
-  it("does not resolve an inventory when a bundled skill policy entry is malformed", async () => {
-    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "skill-index-"));
-    const workspaceDir = path.join(tmp, "workspace");
-    const stateDir = path.join(tmp, "state");
-    writeSkillAt(
-      path.join(workspaceDir, "skills", "visible"),
-      "visible",
-      "Visible skill.",
-    );
-    fs.mkdirSync(stateDir, { recursive: true });
-    fs.writeFileSync(
-      path.join(stateDir, "openclaw.json"),
-      JSON.stringify({
-        skills: { entries: { visible: { enabled: "false" } } },
-      }),
-    );
-
-    await expect(
-      resolveSkillInventory({
-        api: createApi(stateDir, workspaceDir),
-        agentId: "main",
-        bundledSkillsDir: "",
-        cacheTtlMs: 0,
-        homeDir: path.join(tmp, "home"),
-      }),
-    ).resolves.toBeUndefined();
-  });
-
-  it("does not resolve an inventory when skill traversal is incomplete", async () => {
-    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "skill-index-"));
-    const workspaceDir = path.join(tmp, "workspace");
-    const stateDir = path.join(tmp, "state");
-    const skillsDir = path.join(workspaceDir, "skills");
-    writeSkillAt(path.join(skillsDir, "visible"), "visible", "Visible skill.");
-    fs.symlinkSync("loop", path.join(skillsDir, "loop"));
-
-    await expect(
-      resolveSkillInventory({
-        api: createApi(stateDir, workspaceDir),
-        agentId: "main",
-        bundledSkillsDir: "",
-        cacheTtlMs: 0,
-        homeDir: path.join(tmp, "home"),
-      }),
-    ).resolves.toBeUndefined();
-  });
-
-  it.each(["traversal", "frontmatter"])(
-    "logs safe complete inventory %s diagnostics without returning partial skills",
-    async (failure) => {
-      const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "skill-index-"));
-      const workspaceDir = path.join(tmp, "workspace");
-      const stateDir = path.join(tmp, "state");
-      const skillsDir = path.join(workspaceDir, "skills");
-      writeSkillAt(
-        path.join(skillsDir, "visible"),
-        "visible",
-        "Visible skill.",
-      );
-      if (failure === "traversal")
-        fs.symlinkSync("loop", path.join(skillsDir, "loop"));
-      else {
-        fs.mkdirSync(path.join(skillsDir, "private-name"));
-        fs.writeFileSync(
-          path.join(skillsDir, "private-name", "SKILL.md"),
-          "---\nname: [private-key\n---\nprivate-body",
-        );
-      }
-      const warn = vi.fn();
-      setApiLogger({ warn: (message) => warn(message) });
-      try {
-        expect(
-          await resolveSkillInventory({
-            api: createApi(stateDir, workspaceDir),
-            agentId: "main",
-            bundledSkillsDir: "",
-            cacheTtlMs: 0,
-            homeDir: path.join(tmp, "home"),
-          }),
-        ).toBeUndefined();
-        const messages = warn.mock.calls.map(([message]) => message);
-        const message = messages.find((message) =>
-          message.includes("failed to resolve complete skill inventory "),
-        )!;
-        expect(JSON.parse(message.slice(message.indexOf("{")))).toEqual({
-          rootCategory: "workspace",
-          phase: failure === "traversal" ? "stat" : "parse-frontmatter",
-          reason:
-            failure === "traversal" ? "symlink-cycle" : "operation-failed",
-          ...(failure === "traversal" ? { code: "ELOOP" } : {}),
-        });
-        expect(messages.join(" ")).not.toContain(tmp);
-        expect(messages.join(" ")).not.toMatch(
-          /private-key|private-name|private-body/,
-        );
-      } finally {
-        resetApiLogger();
-        fs.rmSync(tmp, { recursive: true, force: true });
-      }
-    },
-  );
-
   it("refreshes the index using the configured skill watcher debounce", async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "skill-index-"));
     const workspaceDir = path.join(tmp, "workspace");
@@ -468,8 +301,8 @@ describe("skill indexer", () => {
       "Second duplicate",
     );
 
-    await resolveSkillInventory({ api, agentId: "main", cacheTtlMs: 0 });
-    await resolveSkillInventory({ api, agentId: "main", cacheTtlMs: 0 });
+    await listAvailableSkills({ api, agentId: "main", cacheTtlMs: 0 });
+    await listAvailableSkills({ api, agentId: "main", cacheTtlMs: 0 });
 
     const prefix = "duplicate skill name ignored while indexing skills ";
     const duplicateWarnings = warnSpy.mock.calls.filter(([message]) =>

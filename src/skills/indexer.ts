@@ -1,9 +1,8 @@
 import { promises as fs } from "node:fs";
 import type { Dirent, Stats } from "node:fs";
-import { createHash } from "node:crypto";
 import path from "node:path";
 import { parseInertYamlFrontmatter } from "./frontmatter.js";
-import { logger } from "../../api.js";
+import { logger } from "../api.js";
 import {
   formatErrorDiagnostic,
   safeErrorClassification,
@@ -18,7 +17,6 @@ import { resolveConfinedFile } from "./paths.js";
 import { skillSourcePriority } from "./types.js";
 import type {
   AvailableSkill,
-  SkillInventoryItem,
   SkillResolutionParams,
   SkillUsageStats,
 } from "./types.js";
@@ -33,39 +31,20 @@ export function resetDuplicateSkillWarningCache(): void {
 
 interface CachedSkillIndex {
   expiresAtMs: number;
-  index: Map<string, IndexedSkill>;
-}
-
-interface IndexedSkill extends AvailableSkill {
-  winnerFingerprint: string;
-  fingerprint: string;
+  index: Map<string, AvailableSkill>;
 }
 
 interface SkillIndexOptions {
   disabledSkillNames?: ReadonlySet<string>;
-  requireComplete?: boolean;
   source?: AvailableSkill["source"];
-}
-
-class InventoryReadError extends Error {
-  constructor(
-    readonly phase: string,
-    readonly diagnostic: ReturnType<typeof safeErrorClassification>,
-  ) {
-    super("Inventory read failed");
-  }
-}
-
-function inventoryReadError(error: unknown, phase: string): InventoryReadError {
-  return error instanceof InventoryReadError
-    ? error
-    : new InventoryReadError(phase, safeErrorClassification(error));
 }
 
 const skillIndexCache = new Map<string, CachedSkillIndex>();
 
 export function clearSkillIndexCache(): void {
   skillIndexCache.clear();
+  skillFileCache.clear();
+  resetDuplicateSkillWarningCache();
 }
 
 function sweepExpiredSkillIndexes(nowMs: number): void {
@@ -93,22 +72,38 @@ function fallbackDescription(content: string): string {
   return paragraph ?? "";
 }
 
+const skillFileCache = new Map<
+  string,
+  {
+    size: number;
+    mtimeMs: number;
+    data: Omit<AvailableSkill, "location" | "source">;
+  }
+>();
+
 async function readSkillFile(
   filePath: string,
   source?: AvailableSkill["source"],
-  requireComplete = false,
-): Promise<IndexedSkill | undefined> {
-  let phase = "resolve-file";
+): Promise<AvailableSkill | undefined> {
   try {
     const resolvedFilePath = await resolveConfinedFile(
       path.dirname(filePath),
       filePath,
     );
     if (!resolvedFilePath) return;
-    phase = "read-file";
-    const raw = await fs.readFile(resolvedFilePath);
-    phase = "parse-frontmatter";
-    const parsed = parseInertYamlFrontmatter(raw.toString("utf-8"));
+    const { size, mtimeMs } = await fs.stat(resolvedFilePath);
+    // Preserve directory-derived names if two aliases point at a nameless file.
+    const key = JSON.stringify([
+      resolvedFilePath,
+      path.basename(path.dirname(filePath)),
+    ]);
+    const cached = skillFileCache.get(key);
+    if (cached?.size === size && cached.mtimeMs === mtimeMs) {
+      return { ...cached.data, location: filePath, source };
+    }
+    const parsed = parseInertYamlFrontmatter(
+      await fs.readFile(resolvedFilePath, "utf8"),
+    );
     const name =
       typeof parsed.data.name === "string"
         ? parsed.data.name.trim()
@@ -118,18 +113,14 @@ async function readSkillFile(
       typeof parsed.data.description === "string"
         ? parsed.data.description.trim()
         : fallbackDescription(parsed.content);
-    return {
-      name,
-      location: filePath,
-      description,
-      winnerFingerprint: createHash("sha256")
-        .update(resolvedFilePath)
-        .digest("hex"),
-      fingerprint: createHash("sha256").update(raw).digest("hex"),
-      source,
-    };
+    skillFileCache.delete(key);
+    skillFileCache.set(key, { size, mtimeMs, data: { name, description } });
+    if (skillFileCache.size > 4096) {
+      const oldest = skillFileCache.keys().next();
+      if (!oldest.done) skillFileCache.delete(oldest.value);
+    }
+    return { name, description, location: filePath, source };
   } catch (err) {
-    if (requireComplete) throw inventoryReadError(err, phase);
     if (!isMissingPathError(err)) {
       logger.warn(
         formatErrorDiagnostic("failed to read referenced skill metadata", err),
@@ -139,42 +130,29 @@ async function readSkillFile(
   }
 }
 
-async function readEntryStat(
-  entryPath: string,
-  requireComplete = false,
-): Promise<Stats | undefined> {
+async function readEntryStat(entryPath: string): Promise<Stats | undefined> {
   try {
     return await fs.stat(entryPath);
-  } catch (error) {
-    if (requireComplete) throw inventoryReadError(error, "stat");
+  } catch {
     return;
   }
 }
 
-async function isSkillFileEntry(
-  dir: string,
-  entry: Dirent,
-  requireComplete = false,
-): Promise<boolean> {
+async function isSkillFileEntry(dir: string, entry: Dirent): Promise<boolean> {
   if (entry.name !== "SKILL.md") return false;
   if (entry.isFile()) return true;
   if (!entry.isSymbolicLink()) return false;
-  return (
-    (
-      await readEntryStat(path.join(dir, entry.name), requireComplete)
-    )?.isFile() ?? false
-  );
+  return (await readEntryStat(path.join(dir, entry.name)))?.isFile() ?? false;
 }
 
 async function resolveChildDirectory(
   dir: string,
   entry: Dirent,
-  requireComplete = false,
 ): Promise<string | undefined> {
   const entryPath = path.join(dir, entry.name);
   if (entry.isDirectory()) return entryPath;
   if (!entry.isSymbolicLink()) return;
-  return (await readEntryStat(entryPath, requireComplete))?.isDirectory()
+  return (await readEntryStat(entryPath))?.isDirectory()
     ? entryPath
     : undefined;
 }
@@ -184,13 +162,17 @@ type DisabledBundledSkillPolicy =
 
 async function resolveDisabledBundledSkillPolicy(
   stateDir: string,
+  config?: unknown,
 ): Promise<DisabledBundledSkillPolicy> {
   const configPath = path.join(stateDir, "openclaw.json");
   let phase = "read-policy";
   try {
-    const content = await fs.readFile(configPath, "utf-8");
-    phase = "parse-policy";
-    const parsed = JSON.parse(content) as unknown;
+    let parsed = config;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      const content = await fs.readFile(configPath, "utf-8");
+      phase = "parse-policy";
+      parsed = JSON.parse(content);
+    }
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
       return { resolved: false };
     }
@@ -244,8 +226,8 @@ export async function readDisabledBundledSkillNames(
 async function buildSkillIndex(
   root: string,
   options: SkillIndexOptions = {},
-): Promise<Map<string, IndexedSkill>> {
-  const index = new Map<string, IndexedSkill>();
+): Promise<Map<string, AvailableSkill>> {
+  const index = new Map<string, AvailableSkill>();
   const visitedDirs = new Set<string>();
   const disabledSkillNames = options.disabledSkillNames ?? new Set<string>();
 
@@ -255,13 +237,7 @@ async function buildSkillIndex(
     let realDir: string;
     try {
       realDir = await fs.realpath(dir);
-    } catch (error) {
-      if (
-        options.requireComplete &&
-        !(depth === 0 && isMissingPathError(error))
-      ) {
-        throw inventoryReadError(error, "realpath");
-      }
+    } catch {
       return;
     }
     if (visitedDirs.has(realDir)) return;
@@ -270,20 +246,15 @@ async function buildSkillIndex(
     let entries: Dirent[];
     try {
       entries = await fs.readdir(dir, { withFileTypes: true });
-    } catch (error) {
-      if (options.requireComplete) throw inventoryReadError(error, "readdir");
+    } catch {
       return;
     }
 
     const skillFileEntry = entries.find((entry) => entry.name === "SKILL.md");
-    if (
-      skillFileEntry &&
-      (await isSkillFileEntry(dir, skillFileEntry, options.requireComplete))
-    ) {
+    if (skillFileEntry && (await isSkillFileEntry(dir, skillFileEntry))) {
       const skill = await readSkillFile(
         path.join(dir, "SKILL.md"),
         options.source,
-        options.requireComplete,
       );
       const key = skill?.name.toLowerCase();
       if (skill && key && !disabledSkillNames.has(key)) {
@@ -292,6 +263,10 @@ async function buildSkillIndex(
           const dedupeKey = `${root}:${skill.location}:${key}`;
           if (!loggedDuplicateSkills.has(dedupeKey)) {
             loggedDuplicateSkills.add(dedupeKey);
+            if (loggedDuplicateSkills.size > 1024) {
+              const oldest = loggedDuplicateSkills.values().next();
+              if (!oldest.done) loggedDuplicateSkills.delete(oldest.value);
+            }
             logger.warn(
               `duplicate skill name ignored while indexing skills ${JSON.stringify({ reason: "duplicate-name" })}`,
             );
@@ -308,11 +283,7 @@ async function buildSkillIndex(
       // Workshop keeps prior versions under .archive. Indexing them first
       // (depth-first, name order) shadows the live skill of the same name.
       if (entry.name === ".archive") continue;
-      const childDir = await resolveChildDirectory(
-        dir,
-        entry,
-        options.requireComplete,
-      );
+      const childDir = await resolveChildDirectory(dir, entry);
       if (childDir) childDirs.push(childDir);
     }
     childDirs.sort((left, right) => left.localeCompare(right));
@@ -329,13 +300,13 @@ async function buildSkillIndex(
 async function getCachedSkillIndex(
   root: string,
   options: { cacheTtlMs?: number; nowMs?: number } & SkillIndexOptions = {},
-): Promise<Map<string, IndexedSkill>> {
+): Promise<Map<string, AvailableSkill>> {
   const nowMs = options.nowMs ?? Date.now();
   const cacheTtlMs = options.cacheTtlMs ?? DEFAULT_SKILL_INDEX_CACHE_TTL_MS;
   const disabledCacheKey = options.disabledSkillNames
     ? [...options.disabledSkillNames].sort().join(",")
     : "";
-  const cacheKey = `${root}\0${options.source ?? ""}\0${disabledCacheKey}\0${cacheTtlMs}\0${options.requireComplete === true}`;
+  const cacheKey = `${root}\0${options.source ?? ""}\0${disabledCacheKey}\0${cacheTtlMs}`;
   sweepExpiredSkillIndexes(nowMs);
 
   const cached = skillIndexCache.get(cacheKey);
@@ -347,7 +318,6 @@ async function getCachedSkillIndex(
 
   const index = await buildSkillIndex(root, {
     disabledSkillNames: options.disabledSkillNames,
-    requireComplete: options.requireComplete,
     source: options.source,
   });
   if (cacheTtlMs > 0) {
@@ -363,97 +333,26 @@ async function getCachedSkillIndex(
 
 async function listSkillIndexes(
   params: SkillResolutionParams,
-  resolvedDisabledBundledSkillNames?: ReadonlySet<string>,
-  requireComplete = false,
-): Promise<Array<Map<string, IndexedSkill>>> {
+): Promise<Array<Map<string, AvailableSkill>>> {
   const stateDir = resolveStateDirFromApi(params.api, process.env);
-  const cacheTtlMs =
-    params.cacheTtlMs ?? resolveSkillIndexCacheTtlMs(params.api.config);
-  let disabledBundledSkillNames = resolvedDisabledBundledSkillNames;
-  const getDisabledBundledSkillNames = async () => {
-    disabledBundledSkillNames ??= await readDisabledBundledSkillNames(stateDir);
-    return disabledBundledSkillNames;
-  };
-
-  const indexes: Array<Map<string, IndexedSkill>> = [];
+  const config = params.api.config;
+  const cacheTtlMs = params.cacheTtlMs ?? resolveSkillIndexCacheTtlMs(config);
+  const indexes: Array<Map<string, AvailableSkill>> = [];
   for (const root of resolveSkillRoots(params)) {
-    try {
-      indexes.push(
-        await getCachedSkillIndex(root.path, {
-          cacheTtlMs,
-          disabledSkillNames:
-            root.source === "bundled"
-              ? await getDisabledBundledSkillNames()
-              : undefined,
-          nowMs: params.nowMs,
-          requireComplete,
-          source: root.source,
-        }),
-      );
-    } catch (error) {
-      if (requireComplete) {
-        const failure = inventoryReadError(error, "index");
-        logger.warn(
-          `failed to resolve complete skill inventory ${JSON.stringify({
-            rootCategory: root.source,
-            phase: failure.phase,
-            ...failure.diagnostic,
-          })}`,
-        );
-      }
-      throw error;
-    }
+    const policy =
+      root.source === "bundled"
+        ? await resolveDisabledBundledSkillPolicy(stateDir, config)
+        : undefined;
+    indexes.push(
+      await getCachedSkillIndex(root.path, {
+        cacheTtlMs,
+        disabledSkillNames: policy?.resolved ? policy.names : undefined,
+        nowMs: params.nowMs,
+        source: root.source,
+      }),
+    );
   }
   return indexes;
-}
-
-export async function resolveSkillInventory(
-  params: SkillResolutionParams,
-): Promise<SkillInventoryItem[] | undefined> {
-  const policy = await resolveDisabledBundledSkillPolicy(
-    resolveStateDirFromApi(params.api, process.env),
-  );
-  if (!policy.resolved) {
-    logger.warn(
-      `failed to resolve complete skill inventory ${JSON.stringify({
-        rootCategory: "configuration",
-        phase: "resolve-policy",
-        reason: "policy-unavailable",
-      })}`,
-    );
-    return;
-  }
-  const inventory: SkillInventoryItem[] = [];
-  const seen = new Set<string>();
-  let indexes: Array<Map<string, IndexedSkill>>;
-  try {
-    indexes = await listSkillIndexes(params, policy.names, true);
-  } catch {
-    return;
-  }
-  for (const index of indexes) {
-    for (const skill of index.values()) {
-      const key = skill.name.toLowerCase();
-      if (seen.has(key) || !skill.source) continue;
-      seen.add(key);
-      inventory.push({
-        name: skill.name,
-        source: skill.source,
-        winnerFingerprint: skill.winnerFingerprint,
-        fingerprint: skill.fingerprint,
-      });
-    }
-  }
-  return inventory;
-}
-
-function stripIndexOnlyFields(skill: IndexedSkill): AvailableSkill {
-  const {
-    fingerprint: _fingerprint,
-    winnerFingerprint: _winnerFingerprint,
-    ...available
-  } = skill;
-  return available;
 }
 
 function stripToolOnlyFields(skill: AvailableSkill): AvailableSkill {
@@ -500,7 +399,7 @@ export async function listAvailableSkills(
       if (source && skill.source?.toLowerCase() !== source) {
         continue;
       }
-      skills.push(stripIndexOnlyFields(skill));
+      skills.push(skill);
     }
   }
   return skills.sort((left, right) => {
@@ -523,7 +422,7 @@ export async function findAvailableSkill(
   for (const index of await listSkillIndexes(params)) {
     const skill = index.get(normalizedName);
     if (skill) {
-      return stripIndexOnlyFields(skill);
+      return skill;
     }
   }
 }
@@ -536,15 +435,16 @@ export async function resolveAvailableSkills(
   const names = uniqueSkillNames(normalizeSkillNames(params.skillNames));
   if (names.length === 0) return [];
 
+  const indexes = await listSkillIndexes(params);
   const skills: AvailableSkill[] = [];
-  const seen = new Set<string>();
   for (const name of names) {
     const normalizedName = name.toLowerCase();
-    if (seen.has(normalizedName)) continue;
-    const skill = await findAvailableSkill({ ...params, name });
-    if (!skill) continue;
-    skills.push(stripToolOnlyFields(skill));
-    seen.add(skill.name.toLowerCase());
+    for (const index of indexes) {
+      const skill = index.get(normalizedName);
+      if (!skill) continue;
+      skills.push(stripToolOnlyFields(skill));
+      break;
+    }
   }
   return skills;
 }

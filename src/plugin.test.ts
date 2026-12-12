@@ -3,9 +3,9 @@ import * as fs from "node:fs";
 import { emitAgentEvent } from "openclaw/plugin-sdk/agent-harness-runtime";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { OpenClawPluginApi } from "../api.js";
-import { logger } from "../api.js";
-import pluginEntry from "../index.js";
+import type { OpenClawPluginApi } from "./api.js";
+import { logger } from "./api.js";
+import pluginEntry from "./index.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import * as skills from "./skills/index.js";
 import * as skillRoots from "./skills/roots.js";
@@ -142,7 +142,7 @@ describe("createPlugin", () => {
           resolveAgentWorkspaceDir: () => stateDir,
         },
         config: {
-          current: () => ({}),
+          current: () => undefined,
         },
         state: {
           resolveStateDir: () => stateDir,
@@ -1073,7 +1073,19 @@ describe("createPlugin", () => {
       undefined,
     );
     vi.spyOn(skills, "listAvailableSkills").mockResolvedValue([]);
-    let current: unknown = { agents: { entries: { coder: {} } } };
+    let current: unknown = {
+      agents: { entries: { coder: {} } },
+      plugins: {
+        entries: {
+          "skill-harness": {
+            config: {
+              qmd: { indexRefreshIntervalSeconds: 300 },
+              skills: { workingSet: { agents: { writer: [] } } },
+            },
+          },
+        },
+      },
+    };
     const schedule = vi.fn();
     createHookHandlersSpy.mockImplementation((deps) => {
       vi.spyOn(deps.qmdSkillIndex, "schedule").mockImplementation(schedule);
@@ -1103,12 +1115,11 @@ describe("createPlugin", () => {
     schedule.mockClear();
     current = { agents: { entries: {} } };
     await vi.advanceTimersByTimeAsync(300_000);
-    expect(schedule).toHaveBeenCalledTimes(2);
-    expect(schedule.mock.calls.map(([id]) => id).sort()).toEqual([
+    expect(schedule).toHaveBeenCalledExactlyOnceWith(
       "main",
-      "writer",
-    ]);
-    expect(activeAgentIds()).toEqual(["main", "writer"]);
+      expect.any(Object),
+    );
+    expect(activeAgentIds()).toEqual(["main"]);
     current = { agents: { entries: [] } };
     expect(activeAgentIds()).toBeUndefined();
     current = undefined;
@@ -1382,7 +1393,7 @@ describe("createPlugin", () => {
   });
 
   it("observes normalized live updates and explicit clearing in the same instance", async () => {
-    let runtimeConfig: Record<string, unknown> = {};
+    let runtimeConfig: Record<string, unknown> | undefined;
     const api = createApi({
       config: {
         plugins: {
@@ -1571,7 +1582,14 @@ describe("createPlugin", () => {
       },
       runtime: {
         agent: { resolveAgentWorkspaceDir: () => stateDir },
-        config: { current: () => apiConfig },
+        config: {
+          current: () => ({
+            ...apiConfig,
+            plugins: {
+              entries: { "skill-harness": { config: api.pluginConfig } },
+            },
+          }),
+        },
         state: { resolveStateDir: () => stateDir },
       } as never,
     });

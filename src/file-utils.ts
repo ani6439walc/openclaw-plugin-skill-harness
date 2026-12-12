@@ -4,8 +4,8 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { resolveStateDir as resolveStateDirFallback } from "openclaw/plugin-sdk/state-paths";
-import type { OpenClawPluginApi } from "../api.js";
-import { logger } from "../api.js";
+import type { OpenClawPluginApi } from "./api.js";
+import { logger } from "./api.js";
 
 /**
  * Safely resolves the OpenClaw state directory from a plugin API instance.
@@ -29,7 +29,7 @@ export function resolveStateDirFromApi(
 
 /**
  * Package root directory. Source tests run from src/, compiled code from
- * dist/src/, so walk up until the plugin manifest is found.
+ * dist/, so walk up until the plugin manifest is found.
  */
 export function resolvePackageRoot(
   startDir = path.dirname(fileURLToPath(import.meta.url)),
@@ -62,14 +62,6 @@ export function statsPath(dataRoot: string): string {
 
 export function reviewLogPath(dataRoot: string): string {
   return path.join(dataRoot, "review.json");
-}
-
-export function agentWorkspacePath(dataRoot: string): string {
-  return path.join(dataRoot, "workspace");
-}
-
-export function agentSessionsPath(dataRoot: string, agentName: string): string {
-  return path.join(dataRoot, "agents", agentName, "sessions");
 }
 
 /**

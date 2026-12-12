@@ -8,9 +8,7 @@ import type {
 } from "./types.js";
 import { REVIEW_TRIGGER } from "./triggers.js";
 import { PROCESSED_EVENTS_RETENTION_DAYS } from "../constants.js";
-import { SKILL_SOURCE_ORDER, type SkillSource } from "../skills/types.js";
 import { relationTypes } from "../skills/relation-graph.js";
-export type SkillPlacementReason = "low-adoption" | "zero-intent-match-usage";
 
 export const PROCESSED_EVENT_OUTCOMES = [
   "skipped",
@@ -87,22 +85,11 @@ export type ProcessedEventRecord = {
   relationSearchCount?: number;
 };
 
-export type ReviewedSkillEpoch = {
-  agentId: string;
-  skillName: string;
-  source: SkillSource;
-  reason: SkillPlacementReason;
-  completedAt: string;
-  outcome: "applied" | "nofinding";
-  eventId: string;
-};
-
 export type ReviewLog = {
   schemaVersion: 9;
   createdAt: string;
   updatedAt: string;
   processedEvents: Record<string, ProcessedEventRecord>;
-  reviewedSkillEpochs: Record<string, ReviewedSkillEpoch>;
   relationInspectionCursors?: Record<
     string,
     { offset: number; updatedAt: string }
@@ -272,9 +259,15 @@ export const StoredRelationChangeSchema = RelationChangeFieldsSchema.safeExtend(
     dedupeKey: z.string().trim().min(1).max(120),
     summary: z.string().trim().min(1).max(500),
     evidence: z.array(z.string().trim().min(1).max(1000)).max(10),
-    correctionGoal: z.string().trim().min(1).max(1000),
-    suggestedChange: z.string().trim().min(1).max(12000),
+    correctionGoal: z.unknown().optional(),
+    suggestedChange: z.unknown().optional(),
   },
+).transform(
+  ({
+    correctionGoal: _goal,
+    suggestedChange: _change,
+    ...finding
+  }): StoredRelationChange => finding,
 );
 
 const ProcessedEventRecordSchema = z
@@ -352,28 +345,13 @@ const ProcessedEventRecordSchema = z
   })
   .transform((record): ProcessedEventRecord => record);
 
-const ReviewedSkillEpochSchema = z
-  .object({
-    agentId: z.string().trim().min(1),
-    skillName: z.string().trim().min(1),
-    source: z.enum(SKILL_SOURCE_ORDER),
-    reason: z.enum(["low-adoption", "zero-intent-match-usage"]),
-    completedAt: z.string(),
-    outcome: z.enum(["applied", "nofinding"]),
-    eventId: z.string().trim().min(1),
-  })
-  .strict();
-
 export const ReviewLogSchema = z
   .object({
     schemaVersion: z.literal(9),
     createdAt: z.string(),
     updatedAt: z.string(),
     processedEvents: z.record(z.string(), ProcessedEventRecordSchema),
-    reviewedSkillEpochs: z.record(
-      z.string().regex(/^[a-f0-9]{64}$/),
-      ReviewedSkillEpochSchema,
-    ),
+    reviewedSkillEpochs: z.unknown().optional(),
     relationInspectionCursors: z
       .record(
         z.string().regex(/^[a-f0-9]{64}$/),
@@ -391,7 +369,7 @@ export const ReviewLogSchema = z
       .optional(),
   })
   .strict()
-  .transform((log): ReviewLog => log);
+  .transform(({ reviewedSkillEpochs: _legacy, ...log }): ReviewLog => log);
 
 export function createReviewLog(nowIso: string): ReviewLog {
   return {
@@ -399,7 +377,6 @@ export function createReviewLog(nowIso: string): ReviewLog {
     createdAt: nowIso,
     updatedAt: nowIso,
     processedEvents: {},
-    reviewedSkillEpochs: {},
   };
 }
 

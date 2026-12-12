@@ -2,7 +2,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { randomUUID } from "node:crypto";
 import { performance } from "node:perf_hooks";
-import { logger } from "../../api.js";
+import { logger } from "../api.js";
 import {
   FileLock,
   readJsonFile,

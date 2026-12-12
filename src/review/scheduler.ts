@@ -1,4 +1,4 @@
-import { logger } from "../../api.js";
+import { logger } from "../api.js";
 import { formatErrorDiagnostic } from "../error-diagnostics.js";
 import type { ResolvedSkillHarnessPluginConfig } from "../types.js";
 import type { ReviewSnapshot } from "./types.js";

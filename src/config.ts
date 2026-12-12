@@ -10,7 +10,6 @@ import {
   DEFAULT_RECENT_USER_CHARS,
   DEFAULT_RECENT_ASSISTANT_CHARS,
 } from "./constants.js";
-import { roundToDecimals } from "./normalize.js";
 import type {
   ContextWindow,
   QmdEndpointConfig,
@@ -20,13 +19,12 @@ import type {
   ResolvedRoutingDecisionConfig,
   ResolvedRoutingScopeConfig,
   ResolvedRoutingSkillsConfig,
-  ResolvedScopeConfig,
   ResolvedSkillHarnessPluginConfig,
   ResolvedSkillSearchConfig,
   ResolvedSkillsConfig,
   ResolvedWorkingSetConfig,
 } from "./types.js";
-import type { OpenClawConfig } from "../api.js";
+import type { OpenClawConfig } from "./api.js";
 import {
   normalizeTypeSafeBaseUrl,
   resolveQmdEndpoint,
@@ -57,10 +55,7 @@ const DEFAULT_CONTEXT_WINDOW: ContextWindow = {
 const DEFAULT_ROUTING_SCOPE: ResolvedRoutingScopeConfig = {
   agents: ["main"],
   chatTypes: ["direct"],
-  allowedChatIds: [],
-  deniedChatIds: [],
 };
-const DEFAULT_SCOPE: ResolvedScopeConfig = DEFAULT_ROUTING_SCOPE;
 
 const DEFAULT_QMD_TIMEOUT_MS = 15_000;
 
@@ -137,13 +132,6 @@ const DEFAULT_REVIEW = {
   },
 } as const;
 
-const DEFAULT_CONFIG: ResolvedSkillHarnessPluginConfig = {
-  qmd: DEFAULT_QMD,
-  skills: DEFAULT_SKILLS,
-  routing: DEFAULT_ROUTING,
-  review: DEFAULT_REVIEW,
-};
-
 const StringListSchema = z
   .union([
     z.string().transform((value) => {
@@ -191,10 +179,8 @@ const ScopeSchema = z
           );
         return filtered.length > 0 ? filtered : ["direct"];
       }),
-    allowedChatIds: StringListSchema,
-    deniedChatIds: StringListSchema,
   })
-  .catch(DEFAULT_SCOPE);
+  .catch(DEFAULT_ROUTING_SCOPE);
 
 const UserContextWindowSchema = z
   .object({
@@ -323,59 +309,12 @@ function resolveRoutingConfig(
   raw: unknown,
   qmdTimeoutMs: number,
 ): ResolvedRoutingConfig {
-  const hasRouting =
-    raw && typeof raw === "object" && !Array.isArray(raw) && "routing" in raw;
-  const rawRouting = hasRouting
-    ? (raw as Record<string, unknown>).routing
-    : undefined;
-  if (
-    rawRouting === null ||
-    (rawRouting !== undefined &&
-      (typeof rawRouting !== "object" || Array.isArray(rawRouting)))
-  ) {
-    RoutingSchema.parse(rawRouting);
-  }
-  const routingInput =
-    rawRouting && typeof rawRouting === "object" && !Array.isArray(rawRouting)
-      ? { ...(rawRouting as Record<string, unknown>) }
-      : {};
-  if (
-    routingInput.skills === undefined &&
-    routingInput.skillCandidates !== undefined
-  ) {
-    const sc = { ...(routingInput.skillCandidates as Record<string, unknown>) };
-    delete sc.enabled;
-    routingInput.skills = sc;
-    delete routingInput.skillCandidates;
-  } else if (
-    routingInput.skills !== undefined &&
-    typeof routingInput.skills === "object"
-  ) {
-    delete (routingInput.skills as Record<string, unknown>).enabled;
-  }
-  delete routingInput.intents;
-  delete routingInput.thresholds;
-  delete routingInput.model;
-  delete routingInput.modelFallback;
-  delete routingInput.thinking;
-  if (
-    routingInput.classifier !== undefined &&
-    typeof routingInput.classifier === "object"
-  ) {
-    const c = routingInput.classifier as Record<string, unknown>;
-    if (routingInput.timeoutMs === undefined && c.timeoutMs !== undefined)
-      routingInput.timeoutMs = c.timeoutMs;
-    if (routingInput.queryMode === undefined && c.queryMode !== undefined)
-      routingInput.queryMode = c.queryMode;
-    if (
-      routingInput.contextWindow === undefined &&
-      c.contextWindow !== undefined
-    )
-      routingInput.contextWindow = c.contextWindow;
-    delete routingInput.classifier;
-  }
-  const resolved = RoutingSchema.parse(routingInput);
-  const out: ResolvedRoutingConfig = {
+  const routing =
+    typeof raw === "object" && raw !== null && "routing" in raw
+      ? raw.routing
+      : undefined;
+  const resolved = RoutingSchema.parse(routing === undefined ? {} : routing);
+  return {
     ...resolved,
     skills: {
       ...resolved.skills,
@@ -388,14 +327,6 @@ function resolveRoutingConfig(
       },
     },
   };
-  Object.defineProperty(out, "skillCandidates", {
-    get() {
-      return this.skills;
-    },
-    enumerable: false,
-    configurable: true,
-  });
-  return out;
 }
 
 const SkillSearchSchema = z
@@ -643,7 +574,6 @@ export function resolveConfig(
     };
   };
   const qmdJev = resolveModelEndpoint(rawQmd?.jev);
-  const decisionModel = resolveModelEndpoint(rawConfig?.decisionModel);
 
   const timeoutMs = clampInt(
     resolved.qmd.timeoutMs,
@@ -679,7 +609,6 @@ export function resolveConfig(
       },
       ...(qmdJev ? { jev: qmdJev } : {}),
     },
-    ...(decisionModel ? { decisionModel } : {}),
     skills: resolvedSkills,
     routing: resolvedRouting,
     review: ReviewSchema.parse(rawConfig?.review),

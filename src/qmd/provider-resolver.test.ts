@@ -7,7 +7,7 @@ import {
   normalizeTypeSafeBaseUrl,
   resolveQmdEndpoint,
 } from "./provider-resolver.js";
-import type { OpenClawConfig } from "../../api.js";
+import type { OpenClawConfig } from "../api.js";
 import type { ResolvedQmdConfig } from "../types.js";
 
 describe("resolveQmdEndpoint", () => {

@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { OpenClawPluginApi } from "../api.js";
+import type { OpenClawPluginApi } from "./api.js";
 import { createPlugin } from "./plugin.js";
 
 interface InvokeOptions {
@@ -13,6 +13,7 @@ interface InvokeOptions {
 
 describe("createPlugin working-set prompt integration", () => {
   let stateDir: string;
+  const disposals: Array<() => void | Promise<void>> = [];
   let originalConfigPath: string | undefined;
 
   beforeEach(() => {
@@ -20,7 +21,9 @@ describe("createPlugin working-set prompt integration", () => {
     originalConfigPath = process.env.OPENCLAW_CONFIG_PATH;
   });
 
-  afterEach(() => {
+  afterEach(async () => {
+    await Promise.all(disposals.splice(0).map((dispose) => dispose()));
+    if (vi.isFakeTimers()) expect(vi.getTimerCount()).toBe(0);
     if (originalConfigPath === undefined) {
       delete process.env.OPENCLAW_CONFIG_PATH;
     } else {
@@ -54,10 +57,15 @@ describe("createPlugin working-set prompt integration", () => {
         agent: {
           resolveAgentWorkspaceDir: () => path.join(stateDir, "workspace"),
         },
-        config: { current: () => options.runtimeConfig ?? {} },
+        config: { current: () => options.runtimeConfig },
         state: { resolveStateDir: () => stateDir },
       },
       on,
+      lifecycle: {
+        onDispose: (dispose: () => void | Promise<void>) => {
+          disposals.push(dispose);
+        },
+      },
       registerTool: vi.fn(),
       registerCommand: vi.fn(),
     } as unknown as OpenClawPluginApi;
@@ -114,7 +122,7 @@ describe("createPlugin working-set prompt integration", () => {
     expect(context).not.toContain("native-main-must-not-load");
   });
 
-  it("injects registration working-set skills when live plugin config is partial", async () => {
+  it("does not restore a removed working set from registration config", async () => {
     writeSkill("static-known");
     const context = await invoke({
       apiConfig: {
@@ -144,8 +152,8 @@ describe("createPlugin working-set prompt integration", () => {
       },
     });
 
-    expect(context).toContain("### Working set skills");
-    expect(context).toContain("\n- static-known:");
+    expect(context).not.toContain("### Working set skills");
+    expect(context).not.toContain("static-known");
     expect(context).not.toContain("<available_skills>");
   });
 

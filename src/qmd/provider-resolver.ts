@@ -1,4 +1,4 @@
-import type { OpenClawConfig } from "../../api.js";
+import type { OpenClawConfig } from "../api.js";
 import type { ResolvedQmdConfig, SecretRef } from "../types.js";
 
 export interface RawQmdEndpointInput {
@@ -297,7 +297,7 @@ export function isJevModel(model?: string): boolean {
 }
 
 /**
- * Normalizes a base URL for TypeSafeClient (@typesafe-ai/sdk).
+ * Normalizes a base URL for QMD’s Jev provider.
  * The SDK appends '/v1/systemone' to baseURL. If the provided URL ends with '/v1',
  * we strip it (e.g. 'https://openrouter.ai/api/v1' -> 'https://openrouter.ai/api').
  */

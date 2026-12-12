@@ -5,7 +5,7 @@ import type { Dirent } from "node:fs";
 import path from "node:path";
 import type { createStore, QMDStore } from "@wei840222/qmd";
 import { parseInertYamlFrontmatter } from "../skills/frontmatter.js";
-import { logger } from "../../api.js";
+import { logger } from "../api.js";
 import {
   formatErrorDiagnostic,
   safeErrorClassification,
@@ -24,6 +24,14 @@ import {
 } from "./provider-resolver.js";
 import { weightedReciprocalRankFusion } from "./rrf.js";
 import { createSkillIndexGc } from "./skill-index-gc.js";
+import {
+  mergeSnapshotSkills,
+  readSnapshotMetadata,
+  resolveSnapshotSkills,
+  snapshotSignature,
+  writeSnapshotMetadata,
+  type SnapshotSkill,
+} from "./snapshot-metadata.js";
 
 const META_COLLECTION = "skill-meta";
 const BODY_COLLECTION = "skill-body";
@@ -411,12 +419,18 @@ export async function writeSkillSnapshot(params: {
     let bodyContent = "";
     try {
       const bodySource = await resolveConfinedFile(skillDir, skill.location);
+      if ("realLocation" in skill && bodySource !== skill.realLocation) {
+        throw Object.assign(new Error("QMD skill source changed"), {
+          code: "SOURCE_CHANGED",
+        });
+      }
       if (!bodySource)
         throw new Error(
           "Skill body is outside the skill root or not a regular file",
         );
       bodyContent = await fs.readFile(bodySource, "utf8");
     } catch (error) {
+      if (errorCode(error) === "SOURCE_CHANGED") throw error;
       logger.warn(
         formatErrorDiagnostic(
           "failed to read skill body for QMD snapshot",
@@ -523,28 +537,31 @@ function parseStoreHits(params: {
   for (const result of params.results) {
     if (!Number.isFinite(result.score)) continue;
     const fromBody = parseFrontmatterIdentity(result.body);
-    let skillName = fromBody.skillName;
-    let relativePath = fromBody.relativePath;
+    let skillName: string | undefined;
+    let relativePath: string | undefined;
+    let recognizedPath = false;
     const pathCandidates = [
       result.filepath,
       result.file,
       result.displayPath,
     ].filter((value): value is string => Boolean(value));
-    if ((!skillName || !relativePath) && params.docsRoot) {
+    if (params.docsRoot) {
       for (const filepath of pathCandidates) {
         const fromPath = skillIdentityFromDocsPath({
           docsRoot: params.docsRoot,
           filepath,
           collection: params.collection,
         });
-        skillName =
-          skillName ??
-          (fromPath.skillName
-            ? params.namesBySegment.get(fromPath.skillName.toLowerCase())
-            : undefined);
-        relativePath = relativePath ?? fromPath.relativePath;
-        if (skillName && relativePath) break;
+        if (!fromPath.skillName) continue;
+        recognizedPath = true;
+        skillName = params.namesBySegment.get(fromPath.skillName.toLowerCase());
+        relativePath = fromPath.relativePath;
+        break;
       }
+    }
+    if (!recognizedPath) {
+      skillName = fromBody.skillName;
+      relativePath = fromBody.relativePath;
     }
     if (!skillName) continue;
     hits.push({
@@ -566,22 +583,20 @@ export type SkillQmdIndexConfigProvider = () =>
 
 export interface SkillQmdScheduleInput {
   skills: readonly AvailableSkill[];
-  sourceRoots: readonly string[];
+  sourceRoots?: readonly string[];
 }
 
 export function skillIndexFingerprint(params: {
-  sourceRoots: readonly string[];
   embeddingModel: string;
   embeddingDimension: number;
+  group?: number;
 }): string {
-  const sourceRoots = [
-    ...new Set(params.sourceRoots.map((root) => path.resolve(root))),
-  ].sort();
   return hash(
     JSON.stringify({
-      sourceRoots,
+      format: "shared-v1",
       embeddingModel: normalizeEmbeddingModel(params.embeddingModel),
       embeddingDimension: params.embeddingDimension,
+      group: params.group ?? 0,
     }),
   );
 }
@@ -590,6 +605,7 @@ type AgentIndexState = {
   fingerprint?: string;
   expectedFingerprint?: string;
   allowedSkillNames: Set<string>;
+  requestedSkills?: readonly SnapshotSkill[];
   scheduling?: Promise<void>;
 };
 
@@ -598,7 +614,6 @@ type SharedIndexState = {
   root: string;
   docsRoot: string;
   databasePath: string;
-  sourceRoots: readonly string[];
   status: SkillQmdIndexStatus;
   store?: QMDStore;
   opening?: Promise<QMDStore | undefined>;
@@ -618,31 +633,18 @@ type SharedIndexState = {
   forceEmbeddingRebuild: boolean;
   lastRefreshError?: unknown;
   agentIds: Set<string>;
-  skillsByAgent: Map<string, readonly AvailableSkill[]>;
+  skillsByAgent: Map<string, readonly SnapshotSkill[]>;
+  publishedSkills: Map<string, readonly SnapshotSkill[]>;
+  rejectedCatalog?: true;
+  revision: number;
   refreshSignature?: string;
-  queuedSignature?: string;
+  refreshedConnection?: string;
+  publishedConnection?: string;
   usable: boolean;
 };
 
 function normalizeAgentId(agentId: string): string {
   return agentId.trim().toLowerCase() || "main";
-}
-
-function skillSetSignature(skills: readonly AvailableSkill[]): string {
-  return hash(
-    JSON.stringify(
-      [...skills]
-        .map((skill) => [
-          skill.name.toLowerCase(),
-          path.resolve(skill.location),
-        ])
-        .sort(
-          (left, right) =>
-            (left[0] ?? "").localeCompare(right[0] ?? "") ||
-            (left[1] ?? "").localeCompare(right[1] ?? ""),
-        ),
-    ),
-  );
 }
 
 export function createSkillQmdIndex(params: {
@@ -683,6 +685,7 @@ export function createSkillQmdIndex(params: {
   const gc = createSkillIndexGc({ skillsRoot, nowMs: now });
   let maintenanceWork: Promise<void> | undefined;
   let discoveryWork = Promise.resolve();
+  let schedulingWork = Promise.resolve<unknown>(undefined);
   const setTimer =
     params.setTimer ??
     ((callback: () => void, delayMs: number) => setTimeout(callback, delayMs));
@@ -702,10 +705,7 @@ export function createSkillQmdIndex(params: {
     return { qmd: raw, ...(skills ? { skills } : {}) };
   }
 
-  function indexState(
-    fingerprint: string,
-    sourceRoots: readonly string[] = [],
-  ): SharedIndexState {
+  function indexState(fingerprint: string): SharedIndexState {
     const existing = indexes.get(fingerprint);
     if (existing) return existing;
     const root = path.join(indexesRoot, fingerprint);
@@ -714,7 +714,6 @@ export function createSkillQmdIndex(params: {
       root,
       docsRoot: path.join(root, "docs"),
       databasePath: path.join(root, "skill-search.sqlite"),
-      sourceRoots: [...sourceRoots],
       status: "idle",
       consecutiveFailures: 0,
       forceEmbeddingRebuild: false,
@@ -722,6 +721,8 @@ export function createSkillQmdIndex(params: {
       needsEmbedding: 0,
       agentIds: new Set(),
       skillsByAgent: new Map(),
+      publishedSkills: new Map(),
+      revision: 0,
       usable: false,
       activeOperations: 0,
     };
@@ -746,6 +747,7 @@ export function createSkillQmdIndex(params: {
   async function writeAgentMapping(
     agentId: string,
     fingerprint: string,
+    names: Set<string>,
   ): Promise<void> {
     const target = mappingPath(agentId);
     const written = await gc.withCatalog(
@@ -753,12 +755,11 @@ export function createSkillQmdIndex(params: {
         await fs.mkdir(mappingsRoot, { recursive: true });
         if (!(await fs.lstat(mappingsRoot)).isDirectory())
           throw new Error("Unsafe QMD mapping directory");
+        if (closed) return true;
         writeJsonAtomic(target, {
           schemaVersion: 1,
           fingerprint,
-          allowedSkillNames: [
-            ...(agents.get(agentId)?.allowedSkillNames ?? []),
-          ].sort(),
+          allowedSkillNames: [...names].sort(),
         });
         gc.markReferenced(fingerprint);
         return true;
@@ -799,6 +800,14 @@ export function createSkillQmdIndex(params: {
           fs.access(state.databasePath),
           fs.access(state.docsRoot),
         ]);
+        const metadata = readSnapshotMetadata(state.root);
+        if (metadata) {
+          state.publishedSkills = new Map(Object.entries(metadata.agents));
+          if (metadata.ready) {
+            state.refreshSignature = metadata.signature;
+            state.publishedConnection = metadata.connection;
+          }
+        }
         state.status = "ready";
         state.usable = true;
       } catch {
@@ -1028,7 +1037,18 @@ export function createSkillQmdIndex(params: {
       models: buildStoreModels(qmd),
       remoteRequestTimeoutMs: qmd.timeoutMs,
     };
-    return { ...connection, signature: JSON.stringify(connection) };
+    const { embed_api_key, generate_api_key, jev_api_key, ...publicModels } =
+      connection.models;
+    return {
+      ...connection,
+      signature: hash(JSON.stringify(connection)),
+      publicSignature: hash(
+        JSON.stringify({
+          models: publicModels,
+          remoteRequestTimeoutMs: qmd.timeoutMs,
+        }),
+      ),
+    };
   }
 
   function waitForOperations(state: SharedIndexState): Promise<void> {
@@ -1174,15 +1194,50 @@ export function createSkillQmdIndex(params: {
     state.lastRefreshError = undefined;
   }
 
-  function mergedSkills(state: SharedIndexState): readonly AvailableSkill[] {
-    const byName = new Map<string, AvailableSkill>();
-    for (const skills of state.skillsByAgent.values()) {
-      for (const skill of skills) {
-        const key = skill.name.toLowerCase();
-        if (!byName.has(key)) byName.set(key, skill);
+  function mergedAgents(
+    state: SharedIndexState,
+  ): Map<string, readonly SnapshotSkill[]> {
+    return new Map([...state.publishedSkills, ...state.skillsByAgent]);
+  }
+
+  function sameMembers(
+    published: ReadonlyMap<string, readonly SnapshotSkill[]>,
+    current: ReadonlyMap<string, readonly SnapshotSkill[]>,
+  ): boolean {
+    return (
+      published.size === current.size &&
+      [...current].every(
+        ([id, skills]) =>
+          JSON.stringify(published.get(id)) === JSON.stringify(skills),
+      )
+    );
+  }
+
+  function readPublishedMembers(
+    state: SharedIndexState,
+    metadata: ReturnType<typeof readSnapshotMetadata>,
+  ) {
+    if (!metadata) return;
+    const active = params.activeAgentIds?.();
+    const members = Object.entries(metadata.agents).filter(([agentId]) => {
+      // Pending publications reserve winners until the writer finishes.
+      if (!metadata.ready) return true;
+      try {
+        const mapping = readJsonFile<{
+          schemaVersion?: unknown;
+          fingerprint?: unknown;
+        }>(mappingPath(agentId));
+        return (
+          mapping.schemaVersion !== 1 ||
+          mapping.fingerprint === state.fingerprint
+        );
+      } catch (error) {
+        return (
+          errorCode(error) !== "ENOENT" || !active || active.includes(agentId)
+        );
       }
-    }
-    return [...byName.values()];
+    });
+    state.publishedSkills = new Map(members);
   }
 
   function armRetry(state: SharedIndexState): void {
@@ -1235,14 +1290,36 @@ export function createSkillQmdIndex(params: {
     armRetry(state);
   }
 
-  async function bindAgents(state: SharedIndexState): Promise<void> {
+  async function bindAgents(
+    state: SharedIndexState,
+    snapshotAgents: ReadonlyMap<string, readonly SnapshotSkill[]>,
+  ): Promise<void> {
     for (const agentId of state.agentIds) {
+      if (closed) return;
       const agent = agents.get(agentId);
-      if (!agent || agent.expectedFingerprint !== state.fingerprint) continue;
-      const previousFingerprint = agent.fingerprint;
+      const skills = snapshotAgents.get(agentId);
+      if (
+        !agent ||
+        !skills ||
+        agent.expectedFingerprint !== state.fingerprint ||
+        agent.requestedSkills !== skills
+      )
+        continue;
+      const names = new Set(skills.map(({ name }) => name));
+      if (
+        agent.fingerprint === state.fingerprint &&
+        names.size === agent.allowedSkillNames.size &&
+        [...names].every((name) => agent.allowedSkillNames.has(name))
+      )
+        continue;
+      await writeAgentMapping(agentId, state.fingerprint, names);
+      if (
+        agent.requestedSkills !== skills ||
+        agent.expectedFingerprint !== state.fingerprint
+      )
+        continue;
       agent.fingerprint = state.fingerprint;
-      await writeAgentMapping(agentId, state.fingerprint);
-      // Legacy per-agent paths must never alias the shared catalog or leases.
+      agent.allowedSkillNames = names;
       const legacySegment = safePathSegment(agentId);
       if (!["indexes", "agents", "leases"].includes(legacySegment)) {
         await fs
@@ -1251,11 +1328,6 @@ export function createSkillQmdIndex(params: {
             force: true,
           })
           .catch(() => undefined);
-      }
-      if (previousFingerprint && previousFingerprint !== state.fingerprint) {
-        const previous = indexes.get(previousFingerprint);
-        previous?.agentIds.delete(agentId);
-        previous?.skillsByAgent.delete(agentId);
       }
     }
   }
@@ -1282,7 +1354,65 @@ export function createSkillQmdIndex(params: {
         try {
           phase = "snapshot";
           await fs.mkdir(state.root, { recursive: true });
-          const skills = mergedSkills(state);
+          // The build lock also fences other plugin generations. Merge their
+          // published members before rewriting a snapshot or publishing mappings.
+          const metadata = readSnapshotMetadata(state.root);
+          readPublishedMembers(state, metadata);
+          const snapshotAgents = mergedAgents(state);
+          const skills = mergeSnapshotSkills(snapshotAgents.values());
+          const published = mergeSnapshotSkills(state.publishedSkills.values());
+          if (
+            !skills ||
+            !published ||
+            !mergeSnapshotSkills([published, skills])
+          ) {
+            throw new Error("QMD index membership changed during scheduling");
+          }
+          const signature = await snapshotSignature(skills);
+          const { signature: connection, publicSignature } = storeConnection();
+          const persistedAgents = Object.fromEntries(snapshotAgents);
+          const sameConnection = state.refreshedConnection
+            ? state.refreshedConnection === connection
+            : metadata?.connection === publicSignature;
+          if (
+            state.usable &&
+            sameConnection &&
+            !state.consecutiveFailures &&
+            metadata?.ready &&
+            metadata.signature === signature
+          ) {
+            if (closed) return true;
+            if (
+              !sameMembers(
+                new Map(Object.entries(metadata.agents)),
+                snapshotAgents,
+              )
+            ) {
+              writeSnapshotMetadata(state.root, {
+                signature,
+                connection: publicSignature,
+                ready: true,
+                agents: persistedAgents,
+              });
+            }
+            state.publishedSkills = snapshotAgents;
+            state.refreshSignature = signature;
+            state.publishedConnection = publicSignature;
+            state.refreshedConnection = connection;
+            await bindAgents(state, snapshotAgents);
+            state.status = "ready";
+            return true;
+          }
+          if (closed) return true;
+          // Claim the sources before touching docs so a failed update cannot
+          // make the same fingerprint available to a conflicting writer.
+          writeSnapshotMetadata(state.root, {
+            signature,
+            connection: publicSignature,
+            ready: false,
+            agents: persistedAgents,
+          });
+          state.publishedSkills = snapshotAgents;
           await writeSkillSnapshot({
             docsRoot: state.docsRoot,
             skills,
@@ -1303,7 +1433,7 @@ export function createSkillQmdIndex(params: {
             if (closed) return true;
             state.usable = true;
             phase = "mapping";
-            await bindAgents(state);
+            await bindAgents(state, snapshotAgents);
             state.status = "ready";
             if (closed) return true;
             phase = "embed";
@@ -1323,6 +1453,17 @@ export function createSkillQmdIndex(params: {
                 "embed",
               );
             } else {
+              // Publish only a completed snapshot. Files changed mid-read
+              // will have a different signature at the next check.
+              writeSnapshotMetadata(state.root, {
+                signature,
+                connection: publicSignature,
+                ready: true,
+                agents: persistedAgents,
+              });
+              state.refreshSignature = signature;
+              state.publishedConnection = publicSignature;
+              state.refreshedConnection = connection;
               resetRetryState(state);
             }
             state.status = "ready";
@@ -1347,24 +1488,39 @@ export function createSkillQmdIndex(params: {
     }
   }
 
+  async function reuseSnapshot(state: SharedIndexState): Promise<boolean> {
+    if (!state.usable || state.consecutiveFailures) return false;
+    const connection = storeConnection();
+    const sameConnection = state.refreshedConnection
+      ? state.refreshedConnection === connection.signature
+      : state.publishedConnection === connection.publicSignature;
+    if (!sameConnection) return false;
+    const members = mergedAgents(state);
+    // A new mapping needs a durable source claim even when it covers only
+    // existing documents. Publish membership under the build lock.
+    if (!sameMembers(state.publishedSkills, members)) return false;
+    const skills = mergeSnapshotSkills(members.values());
+    if (!skills || state.refreshSignature !== (await snapshotSignature(skills)))
+      return false;
+    state.refreshedConnection = connection.signature;
+    await bindAgents(state, members);
+    return true;
+  }
+
   function startRefresh(state: SharedIndexState): Promise<void> {
     if (closed) return Promise.resolve();
     if (state.refreshing) return state.refreshing;
     const refreshing = runBackgroundTask(async () => {
-      state.refreshSignature = skillSetSignature(mergedSkills(state));
-      try {
-        await refreshIndex(state);
-      } finally {
-        if (state.refreshing === refreshing) state.refreshing = undefined;
-        if (
-          !closed &&
-          state.queuedSignature &&
-          state.queuedSignature !== state.refreshSignature
-        ) {
-          state.queuedSignature = undefined;
-          await startRefresh(state);
+      let revision: number;
+      do {
+        revision = state.revision;
+        try {
+          if (await reuseSnapshot(state)) continue;
+        } catch {
+          // Recheck under the build lock and keep refresh error handling centralized.
         }
-      }
+        await refreshIndex(state);
+      } while (!closed && revision !== state.revision);
     });
     state.refreshing = refreshing;
     void refreshing.then(() => {
@@ -1373,44 +1529,78 @@ export function createSkillQmdIndex(params: {
     return refreshing;
   }
 
+  function selectGroup(
+    qmd: ResolvedQmdConfig,
+    skills: readonly SnapshotSkill[],
+  ): SharedIndexState {
+    for (let group = 0; ; group++) {
+      const fingerprint = skillIndexFingerprint({
+        embeddingModel: qmd.embedding.model,
+        embeddingDimension: qmd.embedding.dimension ?? 1536,
+        group,
+      });
+      const state = indexState(fingerprint);
+      if (state.rejectedCatalog) continue;
+      try {
+        const metadata = readSnapshotMetadata(state.root);
+        if (!state.refreshing) readPublishedMembers(state, metadata);
+      } catch {
+        state.rejectedCatalog = true;
+        continue;
+      }
+      if (
+        mergeSnapshotSkills([
+          ...state.publishedSkills.values(),
+          ...state.skillsByAgent.values(),
+          skills,
+        ])
+      )
+        return state;
+    }
+  }
+
   function scheduleLocked(agentId: string, input: SkillQmdScheduleInput): void {
     const agent = agentState(agentId);
     const scheduling = runBackgroundTask(async () => {
-      await initialization;
-      if (closed) return;
-      agent.allowedSkillNames = new Set(
-        input.skills.map((skill) => skill.name),
-      );
-      const { qmd } = config();
-      const fingerprint = skillIndexFingerprint({
-        sourceRoots: input.sourceRoots,
-        embeddingModel: qmd.embedding.model,
-        embeddingDimension: qmd.embedding.dimension,
+      const requestedSkills = await resolveSnapshotSkills(input.skills);
+      if (!mergeSnapshotSkills([requestedSkills])) return;
+      const selected = schedulingWork.then(async () => {
+        await initialization;
+        if (closed || agent.scheduling !== scheduling) return;
+        const { qmd } = config();
+        const state = selectGroup(qmd, requestedSkills);
+        const previous =
+          agent.expectedFingerprint && indexes.get(agent.expectedFingerprint);
+        if (previous && previous !== state) {
+          previous.agentIds.delete(agentId);
+          previous.skillsByAgent.delete(agentId);
+          previous.revision++;
+        }
+        if (agent.fingerprint !== state.fingerprint) {
+          agent.fingerprint = undefined;
+          agent.allowedSkillNames.clear();
+        }
+        agent.expectedFingerprint = state.fingerprint;
+        agent.requestedSkills = requestedSkills;
+        state.agentIds.add(agentId);
+        state.skillsByAgent.set(agentId, requestedSkills);
+        state.revision++;
+        return state;
       });
-      agent.expectedFingerprint = fingerprint;
-      const state = indexState(fingerprint, input.sourceRoots);
-      state.agentIds.add(agentId);
-      state.skillsByAgent.set(agentId, [...input.skills]);
-      const signature = skillSetSignature(mergedSkills(state));
-      if (state.refreshing) {
-        if (signature !== state.refreshSignature)
-          state.queuedSignature = signature;
-        await state.refreshing;
+      schedulingWork = selected.catch(() => undefined);
+      const state = await selected;
+      if (
+        !state ||
+        closed ||
+        (state.lastRefreshError && now() < state.nextRetryAtMs)
+      )
         return;
-      }
-      if (state.lastRefreshError && now() < state.nextRetryAtMs) return;
       await startRefresh(state);
     });
     agent.scheduling = scheduling;
-    void scheduling
-      .catch((error: unknown) => {
-        logger.warn(
-          formatErrorDiagnostic("failed to schedule qmd skill index", error),
-        );
-      })
-      .finally(() => {
-        if (agent.scheduling === scheduling) agent.scheduling = undefined;
-      });
+    void scheduling.finally(() => {
+      if (agent.scheduling === scheduling) agent.scheduling = undefined;
+    });
   }
 
   return {
@@ -1586,7 +1776,8 @@ export function createSkillQmdIndex(params: {
       const agent = agents.get(normalizeAgentId(agentId));
       const fingerprint = agent?.fingerprint ?? agent?.expectedFingerprint;
       if (!fingerprint) return "idle";
-      return indexes.get(fingerprint)?.status ?? "idle";
+      const status = indexes.get(fingerprint)?.status ?? "idle";
+      return status === "ready" && !agent?.fingerprint ? "building" : status;
     },
     maintenance() {
       if (closed || params.readOnly) return Promise.resolve();

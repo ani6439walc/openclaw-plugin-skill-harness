@@ -7,7 +7,7 @@ import { resolveConfig } from "../config.js";
 import { IntentReviewLogWriter } from "../review/log-writer.js";
 import { relationGraphPath } from "../skills/relation-graph.js";
 import { registerRelationSource } from "../skills/relation-sources.js";
-import type { OpenClawPluginApi } from "../../api.js";
+import type { OpenClawPluginApi } from "../api.js";
 import type { IntentReviewScheduler } from "../review/scheduler.js";
 
 let root: string;

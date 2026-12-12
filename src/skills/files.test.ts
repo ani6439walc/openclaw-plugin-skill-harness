@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { listLinkedSkillFiles, readAvailableSkill } from "./files.js";
-import type { OpenClawPluginApi } from "../../api.js";
+import type { OpenClawPluginApi } from "../api.js";
 
 function createApi(stateDir: string, workspaceDir: string): OpenClawPluginApi {
   return {
@@ -39,17 +39,22 @@ function writeStats(stateDir: string): void {
     "stats.json",
   );
   fs.mkdirSync(path.dirname(statsFile), { recursive: true });
+  const today = new Date().toISOString();
   fs.writeFileSync(
     statsFile,
     JSON.stringify({
       schemaVersion: 7,
+      createdAt: today,
+      updatedAt: today,
+      processedEvents: {},
+      daily: { [today.slice(0, 10)]: { skills: { writer: 4 } } },
       skills: {
         writer: {
           usageTurns: 9,
           intentMatchedTurns: 10,
           adoptedTurns: 7,
           adoptionRate: 0.7,
-          last7DaysUsage: 4,
+          lastUsedAt: today,
           lifecycle: "active",
           needsReview: false,
         },

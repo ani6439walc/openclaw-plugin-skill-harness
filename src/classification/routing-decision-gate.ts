@@ -1,4 +1,4 @@
-import type { OpenClawPluginApi } from "../../api.js";
+import type { OpenClawPluginApi } from "../api.js";
 import type { RecentTurn, ResolvedSkillHarnessPluginConfig } from "../types.js";
 import { sanitizePromptInput } from "./conversation-turns.js";
 import {
@@ -9,7 +9,6 @@ import {
   evaluateSelectionWithOutcome,
   type DecisionFallbackReason,
 } from "./selection-runtime.js";
-import { evaluateTypeSafeBooleanBatch } from "./typesafe-boolean.js";
 
 const questionKey = "needs_skill_routing";
 
@@ -113,7 +112,6 @@ export async function evaluateRoutingDecisionGate(params: {
       params.latestUserMessage.trim(),
       params.conversation,
     );
-    const endpoint = config.decisionModel;
     const evaluation = evaluateSelectionWithOutcome({
       api,
       agentId: params.agentId,
@@ -123,10 +121,6 @@ export async function evaluateRoutingDecisionGate(params: {
       purpose: "skill-harness.routing-decision-gate",
       rubricVersion: "2",
       assertCurrent,
-      legacy: endpoint?.model
-        ? () =>
-            evaluateTypeSafeBooleanBatch({ batch, endpoint, signal, timeoutMs })
-        : undefined,
     });
     params.trackEvaluation?.(evaluation);
     const outcome = await Promise.race([evaluation, cancellation]);

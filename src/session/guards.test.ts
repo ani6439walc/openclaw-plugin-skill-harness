@@ -1,8 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
-import type { OpenClawPluginApi } from "../../api.js";
+import type { OpenClawPluginApi } from "../api.js";
 import { resolveConfig } from "../config.js";
 import {
-  isAllowedChatId,
   isAllowedChatType,
   isEnabledForAgent,
   isEligibleInteractiveSession,
@@ -433,37 +432,6 @@ describe("isAllowedChatType", () => {
         {
           sessionKey: "agent:main:group:123",
         },
-      ),
-    ).toBe(false);
-  });
-});
-
-describe("isAllowedChatId", () => {
-  it("allows any when no restrictions", () => {
-    expect(
-      isAllowedChatId(
-        resolveConfig({
-          routing: { scope: { allowedChatIds: [], deniedChatIds: [] } },
-        }),
-        {
-          sessionKey: "agent:main:direct:123",
-        },
-      ),
-    ).toBe(true);
-  });
-
-  it("denies if chatId in denied list", () => {
-    expect(
-      isAllowedChatId(
-        resolveConfig({
-          routing: {
-            scope: {
-              allowedChatIds: [],
-              deniedChatIds: ["discord:direct:123"],
-            },
-          },
-        }),
-        { sessionKey: "agent:main:direct:123", messageProvider: "discord" },
       ),
     ).toBe(false);
   });

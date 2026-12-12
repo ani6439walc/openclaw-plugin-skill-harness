@@ -6,7 +6,7 @@ import {
   type OpenClawConfig,
   type OpenClawPluginApi,
   type OpenClawPluginDefinition,
-} from "../api.js";
+} from "./api.js";
 import { readPluginConfig } from "./plugin-config.js";
 import { resolveConfig } from "./config.js";
 import { canonicalIdentity } from "./normalize.js";
@@ -28,6 +28,7 @@ import {
   resolveOpenClawBundledSkillsDir,
   resolveSkillRoots,
 } from "./skills/roots.js";
+import { clearSkillIndexCache } from "./skills/indexer.js";
 import { suppressNativeSkillsOnStartup } from "./skills/suppress-native.js";
 import { createSkillQmdIndex } from "./qmd/skill-index.js";
 import { activeAgentIdsFromConfig } from "./qmd/active-agents.js";
@@ -119,9 +120,16 @@ export function createPlugin(
     ...api.pluginConfig,
   };
 
-  let config = resolveConfig(registrationPluginConfig, {
-    openClawConfig: getOpenClawConfig(),
-  });
+  const resolveLiveConfig = (): ResolvedSkillHarnessPluginConfig => {
+    const runtimeConfig = getRuntimeConfig();
+    return resolveConfig(
+      runtimeConfig
+        ? (readPluginConfig(runtimeConfig, PLUGIN_ID) ?? {})
+        : registrationPluginConfig,
+      { openClawConfig: runtimeConfig ?? api.config },
+    );
+  };
+  let config = resolveLiveConfig();
 
   return definePluginEntry({
     id: PLUGIN_ID,
@@ -132,16 +140,7 @@ export function createPlugin(
       let syncContributor: (() => void) | undefined;
       const refreshLiveConfigFromRuntime =
         (): ResolvedSkillHarnessPluginConfig => {
-          const livePluginConfig = canAccessRuntime
-            ? readPluginConfig(getRuntimeConfig(), PLUGIN_ID)
-            : api.pluginConfig;
-          const sdkPluginConfig = {
-            ...registrationPluginConfig,
-            ...livePluginConfig,
-          };
-          config = resolveConfig(sdkPluginConfig, {
-            openClawConfig: getOpenClawConfig(),
-          });
+          config = resolveLiveConfig();
           syncContributor?.();
           return config;
         };
@@ -243,6 +242,7 @@ export function createPlugin(
               return;
             const skills = await listAvailableSkills({
               api: runtimeConfigApi,
+              usageStats: {},
               agentId: normalizedAgentId,
               nativeBundledSkillsDir: resolvedNativeBundledSkillsDir,
               sharedRoots: config.skills.sharedRoots,
@@ -359,6 +359,8 @@ export function createPlugin(
             reviewScheduler.dispose(),
             ...backgroundWork,
           ]);
+          tracker.dispose();
+          clearSkillIndexCache();
           await qmdSkillIndex.close();
         })();
         return stopping;
@@ -448,10 +450,11 @@ export function createPlugin(
           config.skills.suppressNativeExtraDirs)
       ) {
         void runBackgroundTask(async () => {
+          const { skills } = refreshLiveConfigFromRuntime();
           await suppressNativeSkillsOnStartup({
-            api,
-            suppressNativeSkillPrompt: config.skills.suppressNativeSkillPrompt,
-            suppressNativeExtraDirs: config.skills.suppressNativeExtraDirs,
+            api: runtimeConfigApi,
+            suppressNativeSkillPrompt: skills.suppressNativeSkillPrompt,
+            suppressNativeExtraDirs: skills.suppressNativeExtraDirs,
           });
         });
       }

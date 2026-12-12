@@ -1,5 +1,4 @@
 export {
-  isAllowedChatId,
   isAllowedChatType,
   isEligibleInteractiveSession,
   isEnabledForAgent,
@@ -20,7 +19,6 @@ export type {
   ToolResultFallback,
 } from "./tracker.js";
 export {
-  defaultTracker,
   extractSkillInfo,
   resolveTurnEventId,
   SessionTracker,

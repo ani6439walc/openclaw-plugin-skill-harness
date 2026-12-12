@@ -140,6 +140,10 @@ export class ToolFallbackRegistry {
     }
   }
 
+  clear(): void {
+    this.entries.clear();
+  }
+
   private prune(now: number): void {
     for (const [key, entry] of this.entries) {
       if (
