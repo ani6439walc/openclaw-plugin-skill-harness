@@ -1,14 +1,23 @@
-import { DEFAULT_SKILL_SEARCH } from "../config.js";
+import { DEFAULT_SKILL_SEARCH, resolveConfig } from "../config.js";
 import { createServer, type Server } from "node:http";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { stat } from "node:fs/promises";
-import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import {
+  mkdtemp,
+  mkdir,
+  readdir,
+  readFile,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { scheduler } from "node:timers/promises";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createStore, type QMDStore, type StoreOptions } from "@wei840222/qmd";
+import { ctx, fixture as promptFixture } from "../hooks/prompt.test-helper.js";
+import * as skillInventory from "../skills/index.js";
 import type { AvailableSkill } from "../skills/types.js";
 import type { ResolvedQmdConfig } from "../types.js";
 import { createSkillQmdIndex } from "./skill-index.js";
@@ -483,7 +492,93 @@ describe("createSkillQmdIndex real QMD integration", () => {
     }
   });
 
-  it("rebuilds a stale visible catalog on search with periodic refresh disabled", async () => {
+  it("keeps the published mapping when prompt routing cannot read the skill catalog", async () => {
+    const fixture = await createEmbeddingFixture();
+    const dataRoot = await mkdtemp(path.join(tmpdir(), "qmd-routing-catalog-"));
+    roots.push(dataRoot);
+    const query = "copperfieldmarker";
+    const skill = await createSkill({
+      name: "fixture",
+      description: "Fixture skill.",
+      body: query,
+    });
+    const index = createSkillQmdIndex({
+      dataRoot,
+      config: () => configFor(fixture.baseUrl),
+      createStore: async (options) => {
+        const store = await createStore(options);
+        store.search = async (input) =>
+          (
+            await store.searchLex(input.query ?? "", {
+              collection: input.collection,
+              limit: input.limit,
+            })
+          ).map((hit) => ({ ...hit, explain: { ftsScores: [0.9] } }));
+        return store;
+      },
+    });
+    const routing = promptFixture(dataRoot);
+    routing.getWorkingSetSkills.mockResolvedValue([]);
+    routing.setConfig(
+      resolveConfig({
+        skills: { includeWorkspaceSkills: false, includeWorkshopSkills: false },
+      }),
+    );
+    routing.search.mockImplementation(index.search);
+    try {
+      index.schedule("main", { skills: [skill] });
+      await waitUntil(
+        () => index.getStatus("main") === "ready",
+        "initial routing catalog publication",
+      );
+      const mappingPath = path.join(
+        dataRoot,
+        "qmd",
+        "skills",
+        "agents",
+        "main.json",
+      );
+      const mapping = await readFile(mappingPath, "utf8");
+      const inventory = vi
+        .spyOn(skillInventory, "listAvailableSkills")
+        .mockRejectedValueOnce(new Error("temporary catalog read failure"))
+        .mockResolvedValue([skill]);
+      const event = {
+        prompt: query,
+        messages: [{ role: "user", content: query }],
+      };
+
+      await routing.handlers.onBeforePromptBuild(
+        { ...event, currentUserMessageId: "catalog-failure" },
+        ctx,
+      );
+      expect(inventory).toHaveBeenCalledTimes(1);
+      expect(routing.search).not.toHaveBeenCalled();
+      expect(routing.selector).not.toHaveBeenCalled();
+      expect(await readFile(mappingPath, "utf8")).toBe(mapping);
+
+      await routing.handlers.onBeforePromptBuild(
+        { ...event, currentUserMessageId: "catalog-recovery" },
+        { ...ctx, runId: "catalog-recovery" },
+      );
+      expect(routing.search).toHaveBeenCalledTimes(1);
+      expect(await routing.search.mock.results[0].value).toMatchObject([
+        { name: "fixture", evidence: [{ collection: "skill-body" }] },
+      ]);
+      expect(routing.selector).toHaveBeenCalledWith(
+        expect.objectContaining({
+          candidateSkills: [expect.objectContaining({ name: "fixture" })],
+        }),
+      );
+      expect(await readFile(mappingPath, "utf8")).toBe(mapping);
+    } finally {
+      await routing.handlers.disposePromptWork();
+      await routing.handlers.reviewScheduler.dispose();
+      await index.close();
+    }
+  });
+
+  it("rebuilds stale catalogs and retires idle stores with periodic refresh disabled", async () => {
     const fixture = await createEmbeddingFixture();
     const dataRoot = await mkdtemp(
       path.join(tmpdir(), "qmd-catalog-recovery-"),
@@ -499,7 +594,18 @@ describe("createSkillQmdIndex real QMD integration", () => {
       description: "Replacement skill",
       body: "silverlinemarker",
     });
+    const third = await createSkill({
+      name: "gamma",
+      description: "Third skill",
+      body: "goldenfieldmarker",
+    });
     let completedEmbeds = 0;
+    let originalFingerprint: string | undefined;
+    let searching = false;
+    const releaseSearch = Promise.withResolvers<void>();
+    const releaseClose = Promise.withResolvers<void>();
+    const closing = new Set<string>();
+    const stores = new Map<string, QMDStore>();
     const config = () => ({
       ...configFor(fixture.baseUrl),
       indexRefreshIntervalSeconds: 0,
@@ -509,11 +615,27 @@ describe("createSkillQmdIndex real QMD integration", () => {
       config,
       createStore: async (options) => {
         const store = await createStore(options);
-        store.search = (input) =>
-          store.searchLex(input.query ?? "", {
+        const fingerprint = path.basename(path.dirname(options.dbPath!));
+        stores.set(fingerprint, store);
+        store.search = async (input) => {
+          if (
+            input.expansionContext === "hold" &&
+            input.collection === "skill-body"
+          ) {
+            searching = true;
+            await releaseSearch.promise;
+          }
+          return store.searchLex(input.query ?? "", {
             collection: input.collection,
             limit: input.limit,
           });
+        };
+        const close = store.close.bind(store);
+        store.close = vi.fn(async () => {
+          closing.add(fingerprint);
+          if (fingerprint === originalFingerprint) await releaseClose.promise;
+          await close();
+        });
         const embed = store.embed.bind(store);
         store.embed = async (input) => {
           const result = await embed(input);
@@ -525,6 +647,17 @@ describe("createSkillQmdIndex real QMD integration", () => {
     });
     const search = (query: string, visibleSkills: readonly AvailableSkill[]) =>
       index.search({ agentId: "main", query, limit: 5, visibleSkills });
+    const catalogRoot = path.join(dataRoot, "qmd", "skills");
+    const fingerprintFor = async (agent: string) => {
+      const raw = await readFile(
+        path.join(catalogRoot, "agents", agent + ".json"),
+        "utf8",
+      );
+      return (JSON.parse(raw) as { fingerprint: string }).fingerprint;
+    };
+    const leasesFor = (fingerprint: string) =>
+      readdir(path.join(catalogRoot, "leases", fingerprint));
+    let activeSearch: ReturnType<typeof index.search> | undefined;
 
     try {
       index.schedule("main", { skills: [previous] });
@@ -535,6 +668,14 @@ describe("createSkillQmdIndex real QMD integration", () => {
       expect(await search("copperfieldmarker", [previous])).toMatchObject([
         { name: "alpha" },
       ]);
+      const original = await fingerprintFor("main");
+      originalFingerprint = original;
+      index.schedule("peer", { skills: [previous] });
+      await waitUntil(
+        () => index.getStatus("peer") === "ready",
+        "shared catalog publication",
+      );
+      expect(await fingerprintFor("peer")).toBe(original);
 
       const visibleSkills = [replacement];
       expect(
@@ -552,10 +693,60 @@ describe("createSkillQmdIndex real QMD integration", () => {
         { name: "beta" },
       ]);
       expect(await search("copperfieldmarker", visibleSkills)).toEqual([]);
+      const replaced = await fingerprintFor("main");
+      expect(stores.get(original)?.close).not.toHaveBeenCalled();
+      expect(await leasesFor(original)).toHaveLength(1);
+
+      activeSearch = index.search({
+        agentId: "peer",
+        query: "copperfieldmarker",
+        limit: 5,
+        visibleSkills: [previous],
+        expansionContext: "hold",
+      });
+      await waitUntil(() => searching, "old catalog search admission");
+      index.schedule("peer", { skills: [third] });
+      await waitUntil(
+        () => completedEmbeds === 3 && index.getStatus("peer") === "ready",
+        "third catalog publication",
+      );
+      const current = await fingerprintFor("peer");
+      expect(stores.get(original)?.close).not.toHaveBeenCalled();
+      expect(await leasesFor(original)).toHaveLength(1);
+
+      releaseSearch.resolve();
+      expect(await activeSearch).toMatchObject([{ name: "alpha" }]);
+      await waitUntil(
+        () => closing.has(original),
+        "drained original store close",
+      );
+      expect(await leasesFor(original)).toHaveLength(1);
+      releaseClose.resolve();
+      await waitUntil(
+        async () => (await leasesFor(original)).length === 0,
+        "original lease release",
+      );
+
+      expect(await search("goldenfieldmarker", [third])).toBeUndefined();
+      await waitUntil(
+        async () => (await fingerprintFor("main")) === current,
+        "reuse of the third catalog",
+      );
+      await waitUntil(
+        async () => (await leasesFor(replaced)).length === 0,
+        "second lease release",
+      );
+      expect(stores.get(original)?.close).toHaveBeenCalledTimes(1);
+      expect(stores.get(replaced)?.close).toHaveBeenCalledTimes(1);
+      expect(stores.get(current)?.close).not.toHaveBeenCalled();
+      expect(await leasesFor(current)).toHaveLength(1);
     } finally {
+      releaseSearch.resolve();
+      releaseClose.resolve();
+      await activeSearch;
       await index.close();
     }
-    expect(completedEmbeds).toBe(2);
+    expect(completedEmbeds).toBe(3);
   });
 
   it("incrementally embeds changes within a catalog and reuses published partitions", async () => {

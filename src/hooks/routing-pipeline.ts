@@ -190,7 +190,7 @@ export function createRoutingPipeline({
       references: 0,
     };
 
-    let visibleSkills: AvailableSkill[] = [];
+    let visibleSkills: AvailableSkill[] | undefined;
     try {
       visibleSkills = await listAvailableSkills({
         api,
@@ -214,7 +214,7 @@ export function createRoutingPipeline({
 
     try {
       const nameMatchResult = matchAvailableSkillNamesWithTokens({
-        skills: visibleSkills,
+        skills: visibleSkills ?? [],
         input: params.latestUserMessage,
         options: params.refreshedConfig.skills.search.nameMatch,
       });
@@ -263,6 +263,11 @@ export function createRoutingPipeline({
       let hits: { id: string; semanticScore: number | null }[] = [];
       let timer: ReturnType<typeof setTimeout> | undefined;
       try {
+        if (!visibleSkills) {
+          fallbackReason = "retrieval-unavailable";
+          searchError = "visible skill catalog unavailable";
+          return;
+        }
         if (!qmdSkillIndex) {
           fallbackReason = "retrieval-unavailable";
           searchError = "qmd skill index unavailable";
@@ -360,7 +365,7 @@ export function createRoutingPipeline({
     await searchSkills();
 
     return {
-      visibleSkills,
+      visibleSkills: visibleSkills ?? [],
       nameCandidates,
       retrievalCandidates,
       retrievalSemanticScores,

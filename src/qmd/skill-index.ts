@@ -845,39 +845,47 @@ export function createSkillQmdIndex(params: {
     }
   }
 
-  // Only idle, unreferenced stores retire. A running search retries this on release.
+  function retireIdleStore(
+    state: SharedIndexState,
+    referenced = state.agentIds.size > 0,
+  ): Promise<void> | undefined {
+    if (
+      closed ||
+      referenced ||
+      state.activeOperations ||
+      state.refreshing ||
+      state.opening ||
+      state.pinning ||
+      state.retiring
+    )
+      return;
+    clearRetryTimer(state);
+    if (!state.releasePin) return;
+    const retiring = (async () => {
+      try {
+        if (state.store) await state.store.close();
+        state.store = undefined;
+        state.connectionSignature = undefined;
+        state.releasePin?.();
+        state.releasePin = undefined;
+      } catch (error) {
+        logger.warn(
+          `failed to close retired qmd skill index ${JSON.stringify({
+            fingerprint: state.fingerprint,
+            ...safeErrorClassification(error),
+          })}`,
+        );
+      }
+    })().finally(() => {
+      state.retiring = undefined;
+    });
+    state.retiring = retiring;
+    return retiring;
+  }
+
   function retireDiscoveryStores(): void {
-    if (!params.readOnly || closed) return;
     for (const state of indexes.values()) {
-      if (
-        state.agentIds.size ||
-        state.activeOperations ||
-        state.opening ||
-        state.pinning ||
-        state.retiring ||
-        !state.releasePin
-      )
-        continue;
-      const retiring = (async () => {
-        try {
-          if (state.store) await state.store.close();
-          state.store = undefined;
-          state.connectionSignature = undefined;
-          state.releasePin?.();
-          state.releasePin = undefined;
-        } catch (error) {
-          logger.warn(
-            `failed to close retired qmd skill index ${JSON.stringify({
-              fingerprint: state.fingerprint,
-              ...safeErrorClassification(error),
-            })}`,
-          );
-        }
-      })();
-      state.retiring = retiring;
-      void retiring.finally(() => {
-        if (state.retiring === retiring) state.retiring = undefined;
-      });
+      void retireIdleStore(state);
     }
   }
 
@@ -1057,7 +1065,10 @@ export function createSkillQmdIndex(params: {
   async function acquireStore(state: SharedIndexState) {
     while (!closed) {
       const store = await ensureStore(state);
-      if (!store || closed) return;
+      if (!store || closed) {
+        void retireIdleStore(state);
+        return;
+      }
       // Another caller may have begun a rotation while this caller resumed.
       if (
         state.opening ||
@@ -1079,7 +1090,7 @@ export function createSkillQmdIndex(params: {
             state.resolveDrained?.();
             state.drained = undefined;
             state.resolveDrained = undefined;
-            retireDiscoveryStores();
+            void retireIdleStore(state);
           }
         },
       };
@@ -1419,7 +1430,7 @@ export function createSkillQmdIndex(params: {
   }
 
   function startRefresh(state: SharedIndexState): Promise<void> {
-    if (closed) return Promise.resolve();
+    if (closed || !state.agentIds.size) return Promise.resolve();
     if (state.refreshing) return state.refreshing;
     const refreshing = runBackgroundTask(async () => {
       let revision: number;
@@ -1431,11 +1442,14 @@ export function createSkillQmdIndex(params: {
           // Recheck under the build lock and keep refresh error handling centralized.
         }
         await refreshIndex(state);
-      } while (!closed && revision !== state.revision);
+      } while (!closed && state.agentIds.size && revision !== state.revision);
     });
     state.refreshing = refreshing;
     void refreshing.then(() => {
-      if (state.refreshing === refreshing) state.refreshing = undefined;
+      if (state.refreshing === refreshing) {
+        state.refreshing = undefined;
+        return retireIdleStore(state);
+      }
     });
     return refreshing;
   }
@@ -1468,6 +1482,7 @@ export function createSkillQmdIndex(params: {
           previous.agentIds.delete(agentId);
           previous.skillsByAgent.delete(agentId);
           previous.revision++;
+          void retireIdleStore(previous);
         }
         if (agent.fingerprint !== state.fingerprint) {
           agent.fingerprint = undefined;
@@ -1718,46 +1733,12 @@ export function createSkillQmdIndex(params: {
         const activeIds = active
           ? new Set(active.map(normalizeAgentId))
           : undefined;
-        const localReferences = new Set<string>();
-        for (const [id, agent] of agents) {
-          if (activeIds && !activeIds.has(id)) continue;
-          if (agent.fingerprint) localReferences.add(agent.fingerprint);
-          if (agent.expectedFingerprint)
-            localReferences.add(agent.expectedFingerprint);
-        }
         for (const state of indexes.values()) {
-          if (
-            localReferences.has(state.fingerprint) ||
-            state.refreshing ||
-            state.opening ||
-            state.pinning ||
-            state.retiring ||
-            state.activeOperations
-          )
-            continue;
-          clearRetryTimer(state);
-          const retiring = (async () => {
-            const store = state.store;
-            if (store) await store.close();
-            state.store = undefined;
-            state.connectionSignature = undefined;
-            state.releasePin?.();
-            state.releasePin = undefined;
-          })();
-          state.retiring = retiring;
-          try {
-            await retiring;
-          } catch (error) {
-            // Keep the store and its lease, but let unrelated indexes retire.
-            logger.warn(
-              `failed to close retired qmd skill index ${JSON.stringify({
-                fingerprint: state.fingerprint,
-                ...safeErrorClassification(error),
-              })}`,
-            );
-          } finally {
-            state.retiring = undefined;
-          }
+          const referenced = activeIds
+            ? [...state.agentIds].some((id) => activeIds.has(id))
+            : state.agentIds.size > 0;
+          const retiring = retireIdleStore(state, referenced);
+          if (retiring) await retiring;
         }
         if (closed) return;
         const result = await gc.collect({
