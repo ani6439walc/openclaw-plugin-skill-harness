@@ -361,7 +361,6 @@ describe("SessionTracker", () => {
       {
         query: "road conditions",
         keywords: '["road"]',
-        urls: "https://example.invalid",
       },
     ];
     expect(staged()).toEqual(expected);
@@ -389,6 +388,60 @@ describe("SessionTracker", () => {
     ).toEqual([{}, ...expected]);
     expect(raw).not.toContain("fixture-legacy-value");
     expect(fs.statSync(file).mode & 0o777).toBe(0o600);
+  });
+
+  it("omits URL fields from staged and persisted Review evidence", async () => {
+    const sessionId = "signed-url-evidence";
+    const turnKey = await persistSessionFixture(tracker, sessionId, {
+      current: { input: "fixture" },
+    });
+    const file = sessionsPath(sessionId + ".json", tempDir);
+    const params = {
+      query: "release artifacts",
+      url: "https://example.invalid/private-download?X-Amz-Signature=fixture-signature",
+      urls: [
+        "https://fixture-user:fixture-password@example.invalid/private-list",
+        "https://example.invalid/another-download?sig=fixture-array-signature",
+      ],
+    };
+    const evidence = { query: params.query };
+    const call = { name: "fetch", toolCallId: "fresh", params };
+
+    await expect(
+      tracker.mergeTurnAndPersist({
+        sessionId,
+        expectedTurnKey: turnKey,
+        bufferToolCalls: true,
+        data: { toolCalls: [call] },
+      }),
+    ).resolves.toBe("applied");
+
+    const pending = Reflect.get(tracker, "stagedToolData") as Map<
+      string,
+      Map<string, Partial<SessionState>>
+    >;
+    expect(
+      pending.get(sessionId)?.get(turnKey)?.toolCalls?.[0]?.params,
+    ).toEqual(evidence);
+
+    const legacy = JSON.parse(fs.readFileSync(file, "utf8"));
+    legacy.current.toolCalls = [
+      {
+        ...call,
+        toolCallId: "legacy",
+        params: { ...params, urls: params.urls.join(", ") },
+      },
+    ];
+    fs.writeFileSync(file, JSON.stringify(legacy));
+
+    await expect(tracker.checkpointToolData(sessionId)).resolves.toBe(
+      "persisted",
+    );
+    expect(
+      JSON.parse(fs.readFileSync(file, "utf8")).current.toolCalls.map(
+        (saved: { params: unknown }) => saved.params,
+      ),
+    ).toEqual([evidence, evidence]);
   });
 
   it("retains sixteen completed history turns without evicting an unsettled predecessor", async () => {
@@ -2038,7 +2091,6 @@ describe("SessionTracker", () => {
         params: {
           path: "/repo/src/review-subagent.ts",
           command: `pnpm run test ${"x".repeat(486)}`,
-          urls: "https://example.com/a, https://example.com/b",
           source: "managed",
           keywords: '["review","prompt"]',
           show_stats: "true",

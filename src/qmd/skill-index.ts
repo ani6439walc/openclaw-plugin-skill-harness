@@ -513,6 +513,7 @@ type AgentIndexState = {
   allowedSkillNames: Set<string>;
   requestedSkills?: readonly SnapshotSkill[];
   scheduling?: Promise<void>;
+  recoveryFingerprint?: string;
 };
 
 type SharedIndexState = {
@@ -1439,10 +1440,15 @@ export function createSkillQmdIndex(params: {
     return refreshing;
   }
 
-  function scheduleLocked(agentId: string, input: SkillQmdScheduleInput): void {
+  function scheduleLocked(
+    agentId: string,
+    resolveSkills: () =>
+      readonly SnapshotSkill[] | Promise<readonly SnapshotSkill[]>,
+    recoveryFingerprint?: string,
+  ): void {
     const agent = agentState(agentId);
     const scheduling = runBackgroundTask(async () => {
-      const requestedSkills = await resolveSnapshotSkills(input.skills);
+      const requestedSkills = await resolveSkills();
       const catalog = catalogSignature(requestedSkills);
       const selected = schedulingWork.then(async () => {
         await initialization;
@@ -1485,15 +1491,21 @@ export function createSkillQmdIndex(params: {
       await startRefresh(state);
     });
     agent.scheduling = scheduling;
+    agent.recoveryFingerprint = recoveryFingerprint;
     void scheduling.finally(() => {
-      if (agent.scheduling === scheduling) agent.scheduling = undefined;
+      if (agent.scheduling === scheduling) {
+        agent.scheduling = undefined;
+        agent.recoveryFingerprint = undefined;
+      }
     });
   }
 
   return {
     schedule(agentId, input) {
       if (closed || params.readOnly) return;
-      scheduleLocked(normalizeAgentId(agentId), input);
+      scheduleLocked(normalizeAgentId(agentId), () =>
+        resolveSnapshotSkills(input.skills),
+      );
     },
     async search({
       agentId,
@@ -1510,14 +1522,14 @@ export function createSkillQmdIndex(params: {
       try {
         // A published mapping can lag behind a newly changed local catalog.
         const { qmd, skills } = config();
+        const visibleSnapshot =
+          visibleSkills && (await resolveSnapshotSkills(visibleSkills));
         const expected =
-          visibleSkills &&
+          visibleSnapshot &&
           skillIndexFingerprint({
             embeddingModel: qmd.embedding.model,
             embeddingDimension: qmd.embedding.dimension ?? 1536,
-            catalog: catalogSignature(
-              await resolveSnapshotSkills(visibleSkills),
-            ),
+            catalog: catalogSignature(visibleSnapshot),
           });
         const discovery = params.readOnly
           ? await acquireDiscovery(normalizedAgentId)
@@ -1529,7 +1541,30 @@ export function createSkillQmdIndex(params: {
             ? indexes.get(agent.fingerprint)
             : undefined;
         lease = discovery?.lease;
-        if (!state || (expected && state.fingerprint !== expected)) return;
+        if (!state || (expected && state.fingerprint !== expected)) {
+          if (
+            !closed &&
+            !params.readOnly &&
+            agent &&
+            visibleSnapshot &&
+            expected
+          ) {
+            const knownFingerprint =
+              agent.fingerprint ?? agent.expectedFingerprint;
+            if (
+              knownFingerprint &&
+              knownFingerprint !== expected &&
+              agent.recoveryFingerprint !== expected
+            ) {
+              scheduleLocked(
+                normalizedAgentId,
+                () => visibleSnapshot,
+                expected,
+              );
+            }
+          }
+          return;
+        }
         const allowedSkillNames =
           discovery?.names ?? new Set(agent?.allowedSkillNames);
         lease ??= await acquireStore(state);

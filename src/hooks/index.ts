@@ -1,4 +1,7 @@
+import { logger } from "../api.js";
+import { formatErrorDiagnostic } from "../error-diagnostics.js";
 import { packageRoot } from "../file-utils.js";
+import { createBackgroundRunner } from "../subagent-runtime.js";
 import { SessionTracker } from "../session/index.js";
 import { SESSION_CHECKPOINT_WAIT_MS } from "../session/tracker.js";
 import { StatsAggregator } from "../stats/index.js";
@@ -18,6 +21,14 @@ import type { PendingNativeRun } from "./pending-native-run.js";
 
 export type { HookDeps } from "./types.js";
 export { formatConversationExpansionContext } from "../skills/search.js";
+
+const MAX_SESSION_CHECKPOINT_RETRIES = 3;
+
+type ClosingSession = {
+  retries: number;
+  timer?: ReturnType<typeof setTimeout>;
+  work?: Promise<void>;
+};
 
 export function createHookHandlers(deps: HookDeps) {
   const dataRoot = deps.dataRoot ?? packageRoot;
@@ -59,10 +70,62 @@ export function createHookHandlers(deps: HookDeps) {
     toolFallbacks,
   });
 
+  const runInBackgroundContext = createBackgroundRunner(deps.api.lifecycle);
+  const closingSessions = new Map<string, ClosingSession>();
+  let disposal: Promise<void> | undefined;
+
+  async function checkpointClosedSession(
+    sessionId: string,
+    closing: ClosingSession,
+  ): Promise<void> {
+    const checkpoint = await tracker.checkpointToolData(
+      sessionId,
+      SESSION_CHECKPOINT_WAIT_MS,
+    );
+    if (checkpoint === "persisted") {
+      tracker.cleanup(sessionId, { deleteFile: false });
+      closingSessions.delete(sessionId);
+      return;
+    }
+    if (
+      disposal ||
+      checkpoint !== "lock-busy" ||
+      closing.retries >= MAX_SESSION_CHECKPOINT_RETRIES
+    )
+      return;
+
+    closing.retries++;
+    const reportRetryFailure = (error: unknown) => {
+      logger.warn(
+        formatErrorDiagnostic("failed to retry session tool checkpoint", error),
+      );
+    };
+    try {
+      closing.timer = runInBackgroundContext(() =>
+        setTimeout(() => {
+          closing.timer = undefined;
+          if (disposal) return;
+          try {
+            closing.work = runInBackgroundContext(() =>
+              checkpointClosedSession(sessionId, closing),
+            ).catch(reportRetryFailure);
+            return closing.work;
+          } catch (error) {
+            reportRetryFailure(error);
+          }
+        }, SESSION_CHECKPOINT_WAIT_MS),
+      );
+      closing.timer.unref();
+    } catch (error) {
+      reportRetryFailure(error);
+    }
+  }
+
   async function onSessionEnd(
     _event: PluginHookSessionEndEvent,
     ctx: PluginHookSessionContext,
   ) {
+    if (disposal || closingSessions.has(ctx.sessionId)) return;
     promptExecutions.removeSession(ctx.sessionId);
     turnAssociations.removeSession(ctx.sessionId);
     tools.removeSession(ctx.sessionId);
@@ -70,13 +133,10 @@ export function createHookHandlers(deps: HookDeps) {
     for (const [runId, pending] of pendingNativeRuns) {
       if (pending.sessionId === ctx.sessionId) pendingNativeRuns.delete(runId);
     }
-    const checkpoint = await tracker.checkpointToolData(
-      ctx.sessionId,
-      SESSION_CHECKPOINT_WAIT_MS,
-    );
-    if (checkpoint === "persisted") {
-      tracker.cleanup(ctx.sessionId, { deleteFile: false });
-    }
+    const closing: ClosingSession = { retries: 0 };
+    closingSessions.set(ctx.sessionId, closing);
+    closing.work = checkpointClosedSession(ctx.sessionId, closing);
+    await closing.work;
     tracker.cleanupExpired();
   }
 
@@ -90,10 +150,32 @@ export function createHookHandlers(deps: HookDeps) {
     onAgentLifecycleEvent: finalization.onAgentLifecycleEvent,
     reviewScheduler: finalization.reviewScheduler,
     onSessionEnd,
-    async disposePromptWork() {
-      await promptExecutions.dispose();
-      pendingNativeRuns.clear();
-      tools.dispose();
+    disposePromptWork() {
+      if (disposal) return disposal;
+      for (const closing of closingSessions.values()) {
+        clearTimeout(closing.timer);
+        closing.timer = undefined;
+      }
+      disposal = (async () => {
+        await promptExecutions.dispose();
+        pendingNativeRuns.clear();
+        tools.dispose();
+        await Promise.all(
+          [...closingSessions].map(async ([sessionId, closing]) => {
+            await closing.work;
+            if (closingSessions.has(sessionId)) {
+              await checkpointClosedSession(sessionId, closing);
+            }
+          }),
+        );
+        if (closingSessions.size > 0) {
+          logger.warn(
+            `session tool evidence remained unflushed at shutdown (sessions=${closingSessions.size})`,
+          );
+          closingSessions.clear();
+        }
+      })();
+      return disposal;
     },
   };
 }

@@ -74,7 +74,7 @@ The managed skill index lives under `dataRoot/qmd/skills/`. `review.enabled` con
 
 `stats.json` v8 retains per-skill usage, recommendation and adoption totals, last use time, seven UTC date buckets and 90 days of deduplication receipts. Derive adoption rate, lifecycle and review flags on read. Read v7 totals, `daily.*.skills` and `processedEvents` in place. The first accepted write migrates them under a file lock. Warn and preserve unsupported or damaged files. Cache parsed usage reads by filesystem mtime and size.
 
-Session, statistics and Review JSON use atomic writes in mode `0600`. Tool parameters are allowlisted. Omit values with credential patterns before truncating to 500 characters, both before staging and at the persistence boundary. Tool and load observations accumulate in memory until a checkpoint or settlement. Session closure checkpoints with a 250 ms lock budget and keeps unflushed evidence available for the next checkpoint. The tracker keeps 16 completed history turns and protects pending evidence during cache eviction.
+Session, statistics and Review JSON use atomic writes in mode `0600`. Tool parameters are allowlisted. Omit the `url` and `urls` fields entirely, and omit other values with credential patterns before truncating to 500 characters. Apply the same policy before staging and at the persistence boundary. Tool and load observations accumulate in memory until a checkpoint or settlement. Session closure checkpoints with a 250 ms lock budget and retries lock contention up to three times in the owning instance. Shutdown cancels pending retry timers, drains in-flight checkpoints and attempts a final bounded checkpoint for closed sessions with pending evidence before disposing the tracker. The tracker keeps 16 completed history turns and protects pending evidence during cache eviction.
 
 Prompt injection follows a compact attribute layout to minimize prompt tokens:
 
@@ -88,7 +88,7 @@ Skill root precedence is workshop → workspace → project `.agents/skills` →
 
 Keep the [tool contracts](#detailed-tool-contracts) aligned with `src/skills/tools.ts` and `src/skills/files.ts`.
 
-Full registration owns skill index refreshes and native-config normalization. Discovery opens published indexes read-only. Preserve stable index identity across captured plugin generations. On disposal, stop refresh timers, cancel Review scheduling, drain active work and close the index.
+Full registration owns skill index refreshes and native-config normalization. A search that detects a stale catalog fingerprint rejects the published index and queues one rebuild for the visible catalog, even when periodic refresh is disabled. Discovery opens published indexes read-only and also rejects stale mappings. Preserve stable index identity across captured plugin generations. On disposal, stop refresh timers, cancel Review scheduling, drain active work and close the index.
 
 Capture the owning instance's public `api.lifecycle.runInBackgroundContext`
 when installing background resources, and use it again for each timer callback.

@@ -10,7 +10,10 @@ import os from "node:os";
 import path from "node:path";
 import type { OpenClawPluginApi } from "../api.js";
 import { FileLock, sessionsPath } from "../file-utils.js";
-import { SessionTracker } from "../session/tracker.js";
+import {
+  SESSION_CHECKPOINT_WAIT_MS,
+  SessionTracker,
+} from "../session/tracker.js";
 import { resolveConfig } from "../config.js";
 import { formatConversationExpansionContext } from "./index.js";
 import { SKILL_HARNESS_SYSTEM_CONTEXT as BASE_SKILL_HARNESS_SYSTEM_CONTEXT } from "./system-context.js";
@@ -61,75 +64,92 @@ describe("createHookHandlers session cleanup", () => {
     },
   );
 
-  it("retains unflushed tool calls and skill loads when the session-end checkpoint is contended", async () => {
-    const root = fs.mkdtempSync(
-      path.join(os.tmpdir(), "skill-session-end-lock-"),
-    );
-    const tracker = SessionTracker.create(root);
-    const sessionId = "ended-with-pending-evidence";
-    const turnKey = "turn";
-    const file = sessionsPath(sessionId + ".json", root);
-    const lock = new FileLock(file);
-    const handlers = createHookHandlers({
-      tracker,
-      api: { config: {} } as OpenClawPluginApi,
-      config: () => resolveConfig({}),
-    });
-    const ctx = { sessionId };
-    const end = () =>
-      handlers.onSessionEnd({ sessionId, messageCount: 1 }, ctx);
-    const toolCalls = [
-      { toolCallId: "call", name: "read", params: { path: "guide.txt" } },
-    ];
-    const skillsUsed = [
-      { name: "workshop-guide", path: "/skills/workshop-guide/SKILL.md" },
-    ];
-    try {
-      await tracker.preparePromptTurn({
-        sessionId,
-        runId: turnKey,
-        agentId: "main",
-        input: "fixture",
-        startedAt: new Date().toISOString(),
-      });
-      expect(await lock.acquire()).toBe(true);
-      await expect(
-        tracker.mergeTurnAndPersist({
-          sessionId,
-          expectedTurnKey: turnKey,
-          bufferToolCalls: true,
-          data: { toolCalls, skillsUsed },
-        }),
-      ).resolves.toBe("applied");
-      await expect(tracker.checkpointToolData(sessionId)).resolves.toBe(
-        "lock-busy",
+  it.each(["retry", "shutdown"] as const)(
+    "flushes both evidence streams after one contended session_end via %s",
+    async (recovery) => {
+      const root = fs.mkdtempSync(
+        path.join(os.tmpdir(), "skill-session-end-lock-"),
       );
-      await end();
-      expect(
-        JSON.parse(fs.readFileSync(file, "utf8")).current,
-      ).not.toHaveProperty("toolCalls");
-      expect(
-        JSON.parse(fs.readFileSync(file, "utf8")).current,
-      ).not.toHaveProperty("skillsUsed");
-      expect(tracker.getCurrentState(sessionId)).toMatchObject({
-        toolCalls,
-        skillsUsed,
+      const tracker = SessionTracker.create(root);
+      const sessionId = "ended-with-pending-evidence";
+      const turnKey = "turn";
+      const file = sessionsPath(sessionId + ".json", root);
+      const lock = new FileLock(file);
+      const runInBackgroundContext = vi.fn(<T>(run: () => T) => run());
+      const handlers = createHookHandlers({
+        tracker,
+        api: {
+          config: {},
+          lifecycle: { runInBackgroundContext },
+        } as OpenClawPluginApi,
+        config: () => resolveConfig({}),
       });
+      const toolCalls = [
+        { toolCallId: "call", name: "read", params: { path: "guide.txt" } },
+      ];
+      const skillsUsed = [
+        { name: "workshop-guide", path: "/skills/workshop-guide/SKILL.md" },
+      ];
+      const readCurrent = () =>
+        JSON.parse(fs.readFileSync(file, "utf8")).current;
+      vi.useFakeTimers();
+      try {
+        await tracker.preparePromptTurn({
+          sessionId,
+          runId: turnKey,
+          agentId: "main",
+          input: "fixture",
+          startedAt: new Date().toISOString(),
+        });
+        expect(await lock.acquire()).toBe(true);
+        await expect(
+          tracker.mergeTurnAndPersist({
+            sessionId,
+            expectedTurnKey: turnKey,
+            bufferToolCalls: true,
+            data: { toolCalls, skillsUsed },
+          }),
+        ).resolves.toBe("applied");
 
-      lock.release();
-      await end();
-      expect(JSON.parse(fs.readFileSync(file, "utf8")).current).toMatchObject({
-        toolCalls,
-        skillsUsed,
-      });
-      expect(tracker.getCurrentState(sessionId)).toBeUndefined();
-    } finally {
-      lock.release();
-      await handlers.disposePromptWork();
-      tracker.dispose();
-      fs.rmSync(root, { recursive: true, force: true });
-    }
-  });
+        const ended = handlers.onSessionEnd(
+          { sessionId, messageCount: 1 },
+          { sessionId },
+        );
+        await vi.advanceTimersByTimeAsync(SESSION_CHECKPOINT_WAIT_MS);
+        await ended;
+        expect(vi.getTimerCount()).toBe(1);
+        expect(readCurrent()).not.toHaveProperty("toolCalls");
+        expect(readCurrent()).not.toHaveProperty("skillsUsed");
+        expect(tracker.getCurrentState(sessionId)).toMatchObject({
+          toolCalls,
+          skillsUsed,
+        });
+
+        const drain =
+          recovery === "shutdown" ? handlers.disposePromptWork() : undefined;
+        lock.release();
+        await vi.advanceTimersByTimeAsync(SESSION_CHECKPOINT_WAIT_MS);
+        await drain;
+        expect(runInBackgroundContext).toHaveBeenCalledTimes(
+          recovery === "retry" ? 2 : 1,
+        );
+        expect(readCurrent()).toMatchObject({ toolCalls, skillsUsed });
+        expect(tracker.getCurrentState(sessionId)).toBeUndefined();
+      } finally {
+        lock.release();
+        try {
+          const drain = handlers.disposePromptWork();
+          await vi.advanceTimersByTimeAsync(2 * SESSION_CHECKPOINT_WAIT_MS);
+          await drain;
+          tracker.dispose();
+          expect(vi.getTimerCount()).toBe(0);
+        } finally {
+          vi.useRealTimers();
+          fs.rmSync(root, { recursive: true, force: true });
+        }
+      }
+    },
+  );
 
   it.each(["new", "shutdown", undefined] as const)(
     "runs expired session retention cleanup when session_end reason is %s",

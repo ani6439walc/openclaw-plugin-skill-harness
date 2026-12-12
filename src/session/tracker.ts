@@ -193,6 +193,7 @@ function sanitizeReviewInput(value: string | undefined): string | undefined {
 
 const REVIEW_PARAM_MAX_CHARS = 500;
 
+// URL fields can carry access grants in any part of the value.
 const SAFE_REVIEW_PARAM_KEYS = new Set([
   "command",
   "cwd",
@@ -210,8 +211,6 @@ const SAFE_REVIEW_PARAM_KEYS = new Set([
   "show_stats",
   "skillName",
   "source",
-  "url",
-  "urls",
   "workdir",
 ]);
 
@@ -231,7 +230,7 @@ const SENSITIVE_REVIEW_PARAM_VALUE_PATTERNS = [
 ];
 
 function hasSensitiveToolValue(value: string): boolean {
-  // Decode ASCII escapes for detection only, including URL query keys.
+  // Decode ASCII escapes for detection only, including embedded query keys.
   const decoded = value.replace(/%([a-f0-9]{2})/gi, (_, hex: string) =>
     String.fromCharCode(Number.parseInt(hex, 16)),
   );

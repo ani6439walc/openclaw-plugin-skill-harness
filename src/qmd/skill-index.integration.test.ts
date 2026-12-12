@@ -483,6 +483,81 @@ describe("createSkillQmdIndex real QMD integration", () => {
     }
   });
 
+  it("rebuilds a stale visible catalog on search with periodic refresh disabled", async () => {
+    const fixture = await createEmbeddingFixture();
+    const dataRoot = await mkdtemp(
+      path.join(tmpdir(), "qmd-catalog-recovery-"),
+    );
+    roots.push(dataRoot);
+    const previous = await createSkill({
+      name: "alpha",
+      description: "Original skill",
+      body: "copperfieldmarker",
+    });
+    const replacement = await createSkill({
+      name: "beta",
+      description: "Replacement skill",
+      body: "silverlinemarker",
+    });
+    let completedEmbeds = 0;
+    const config = () => ({
+      ...configFor(fixture.baseUrl),
+      indexRefreshIntervalSeconds: 0,
+    });
+    const index = createSkillQmdIndex({
+      dataRoot,
+      config,
+      createStore: async (options) => {
+        const store = await createStore(options);
+        store.search = (input) =>
+          store.searchLex(input.query ?? "", {
+            collection: input.collection,
+            limit: input.limit,
+          });
+        const embed = store.embed.bind(store);
+        store.embed = async (input) => {
+          const result = await embed(input);
+          completedEmbeds++;
+          return result;
+        };
+        return store;
+      },
+    });
+    const search = (query: string, visibleSkills: readonly AvailableSkill[]) =>
+      index.search({ agentId: "main", query, limit: 5, visibleSkills });
+
+    try {
+      index.schedule("main", { skills: [previous] });
+      await waitUntil(
+        () => completedEmbeds === 1 && index.getStatus("main") === "ready",
+        "initial catalog publication",
+      );
+      expect(await search("copperfieldmarker", [previous])).toMatchObject([
+        { name: "alpha" },
+      ]);
+
+      const visibleSkills = [replacement];
+      expect(
+        await Promise.all([
+          search("copperfieldmarker", visibleSkills),
+          search("silverlinemarker", visibleSkills),
+        ]),
+      ).toEqual([undefined, undefined]);
+
+      await waitUntil(
+        () => completedEmbeds === 2 && index.getStatus("main") === "ready",
+        "automatic rebuild of the changed catalog",
+      );
+      expect(await search("silverlinemarker", visibleSkills)).toMatchObject([
+        { name: "beta" },
+      ]);
+      expect(await search("copperfieldmarker", visibleSkills)).toEqual([]);
+    } finally {
+      await index.close();
+    }
+    expect(completedEmbeds).toBe(2);
+  });
+
   it("incrementally embeds changes within a catalog and reuses published partitions", async () => {
     const fixture = await createEmbeddingFixture();
     const dataRoot = await mkdtemp(
