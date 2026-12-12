@@ -390,6 +390,8 @@ Runtime state lives separately from package files under `~/.openclaw/plugins/ski
 
 Skill-index refresh warnings include a JSON diagnostic suffix with the index fingerprint, failure phase, a fixed reason code, whether an existing store remains searchable, consecutive failures, retry delay, and a redacted error diagnostic (`errorName`, string `errorCode`, truncated `errorMessage`). A recovery message records the previous failure count when a later refresh and embedding check succeed. These fields survive the host's single-string logger contract. Credential assignments and `sk-` tokens are redacted; stacks, causes, raw provider bodies, queries, and credentials are excluded. Unknown failures use `operation-failed`. A refresh warning alone does not mean searches are unavailable.
 
+If the plugin cannot probe the native bundled skill root due to an I/O error, it preserves the published QMD mapping and retries the probe on the next discovery. Search can still return name matches from the available roots while the inventory is incomplete. Gateway stop and plugin disposal cancel index refresh and store retirement retries before waiting for active work to drain.
+
 The plugin keeps the turn open through provider fallback attempts and finalizes it when OpenClaw publishes the settled run outcome. Statistics and Review cadence use that outcome. Finalization taking 25 seconds emits one slow warning with its current phase (finalization, statistics, or Review preparation). If the work finishes after the warning, a completion message records elapsed time and outcome. The timer only reports progress.
 
 ### Verify relation Review after an upgrade

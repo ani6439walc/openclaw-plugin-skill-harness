@@ -53,7 +53,8 @@ export interface SkillResolutionParams {
   api: import("../api.js").OpenClawPluginApi;
   agentId: string;
   bundledSkillsDir?: string;
-  nativeBundledSkillsDir?: string;
+  /** Null indicates a failed probe, so the inventory cannot be complete. */
+  nativeBundledSkillsDir?: string | null;
   sharedRoots?: readonly string[];
   cacheTtlMs?: number;
   nowMs?: number;

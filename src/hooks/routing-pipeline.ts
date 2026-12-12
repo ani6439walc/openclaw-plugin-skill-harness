@@ -99,7 +99,7 @@ export function createRoutingPipeline({
 }) {
   const { api, config } = deps;
   const bundledSkillsDir = deps.bundledSkillsDir;
-  const nativeBundledSkillsDir = deps.nativeBundledSkillsDir;
+  const getNativeBundledSkillsDir = deps.getNativeBundledSkillsDir;
   const sharedRoots = () => deps.getSharedRoots?.() ?? [];
   const effectiveRoutingSelector = deps.routingSelector ?? runJevUnifiedRouting;
   const qmdSkillIndex = deps.qmdSkillIndex;
@@ -197,7 +197,7 @@ export function createRoutingPipeline({
         usageStats: {},
         agentId: params.routing.effectiveAgentId,
         bundledSkillsDir,
-        nativeBundledSkillsDir: await nativeBundledSkillsDir,
+        nativeBundledSkillsDir: await getNativeBundledSkillsDir?.(),
         sharedRoots: sharedRoots(),
       });
     } catch (error) {

@@ -453,7 +453,12 @@ export async function scanAvailableSkills(
     if (usageComparison !== 0) return usageComparison;
     return left.name.localeCompare(right.name);
   });
-  return { skills, complete: scans.every((scan) => scan.complete) };
+  return {
+    skills,
+    complete:
+      params.nativeBundledSkillsDir !== null &&
+      scans.every((scan) => scan.complete),
+  };
 }
 
 export async function listAvailableSkills(

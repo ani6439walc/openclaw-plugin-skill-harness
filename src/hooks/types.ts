@@ -155,7 +155,7 @@ export type HookDeps = {
   getWorkingSetSkills?: (agentId: string) => string[] | Promise<string[]>;
 
   bundledSkillsDir?: string;
-  nativeBundledSkillsDir?: Promise<string | undefined>;
+  getNativeBundledSkillsDir?: () => Promise<string | undefined | null>;
   getSharedRoots?: () => readonly string[];
   dataRoot?: string;
   turnAssociations?: TurnAssociationRegistry;

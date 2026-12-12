@@ -27,7 +27,7 @@ export interface RegisterSkillToolsOptions {
   qmdSkillIndex?: SkillQmdIndex;
   scheduleSkillSearchIndex?: (agentId: string) => void;
   bundledSkillsDir?: string;
-  nativeBundledSkillsDir?: Promise<string | undefined>;
+  getNativeBundledSkillsDir?: () => Promise<string | undefined | null>;
   getSharedRoots?: () => readonly string[];
   getSearchConfig?: () => ResolvedSkillSearchConfig;
   homeDir?: string;
@@ -138,7 +138,8 @@ export function registerSkillTools(
               api,
               agentId,
               bundledSkillsDir: options.bundledSkillsDir,
-              nativeBundledSkillsDir: await options.nativeBundledSkillsDir,
+              nativeBundledSkillsDir:
+                await options.getNativeBundledSkillsDir?.(),
               sharedRoots: options.getSharedRoots?.(),
               homeDir: options.homeDir,
             });
@@ -267,7 +268,8 @@ export function registerSkillTools(
                   api,
                   agentId,
                   bundledSkillsDir: options.bundledSkillsDir,
-                  nativeBundledSkillsDir: await options.nativeBundledSkillsDir,
+                  nativeBundledSkillsDir:
+                    await options.getNativeBundledSkillsDir?.(),
                   sharedRoots: options.getSharedRoots?.(),
                   homeDir: options.homeDir,
                   usageStats: {},
@@ -428,7 +430,8 @@ export function registerSkillTools(
                 filePath: optionalStringParam(params, "file_path"),
                 nameMatch: options.getSearchConfig?.().nameMatch,
                 bundledSkillsDir: options.bundledSkillsDir,
-                nativeBundledSkillsDir: await options.nativeBundledSkillsDir,
+                nativeBundledSkillsDir:
+                  await options.getNativeBundledSkillsDir?.(),
                 sharedRoots: options.getSharedRoots?.(),
                 homeDir: options.homeDir,
               });

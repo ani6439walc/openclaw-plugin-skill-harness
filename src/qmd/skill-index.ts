@@ -574,7 +574,7 @@ export function createSkillQmdIndex(params: {
   nowMs?: () => number;
   setTimer?: (callback: () => void, delayMs: number) => unknown;
   clearTimer?: (timer: unknown) => void;
-}): SkillQmdIndex {
+}): SkillQmdIndex & { stopAdmission(): void } {
   const runInBackgroundContext =
     params.runInBackgroundContext ?? ((run) => run());
   const runBackgroundTask = (
@@ -593,6 +593,7 @@ export function createSkillQmdIndex(params: {
     }
   };
   const agents = new Map<string, AgentIndexState>();
+  let admissionStopped = false;
   let closed = false;
   const indexes = new Map<string, SharedIndexState>();
   const skillsRoot = path.join(params.dataRoot, "qmd", "skills");
@@ -871,7 +872,11 @@ export function createSkillQmdIndex(params: {
     state: SharedIndexState,
     isReferenced: () => boolean,
   ): void {
-    if (closed || isReferenced() || state.retirementRetryTimer !== undefined)
+    if (
+      admissionStopped ||
+      isReferenced() ||
+      state.retirementRetryTimer !== undefined
+    )
       return;
     const failures = (state.retirementFailures ?? 0) + 1;
     state.retirementFailures = failures;
@@ -879,6 +884,7 @@ export function createSkillQmdIndex(params: {
       state.retirementRetryTimer = runInBackgroundContext(() =>
         setTimer(() => {
           state.retirementRetryTimer = undefined;
+          if (admissionStopped) return Promise.resolve();
           return runBackgroundTask(() => retireIdleStore(state, isReferenced));
         }, retryDelayMs(failures)),
       );
@@ -897,7 +903,7 @@ export function createSkillQmdIndex(params: {
     isReferenced = () => state.agentIds.size > 0,
   ): Promise<void> | undefined {
     if (
-      closed ||
+      admissionStopped ||
       isReferenced() ||
       state.retirementRetryTimer !== undefined ||
       state.activeOperations ||
@@ -1212,13 +1218,13 @@ export function createSkillQmdIndex(params: {
   }
 
   function armRetry(state: SharedIndexState): void {
-    if (closed || state.retryTimer !== undefined) return;
+    if (admissionStopped || state.retryTimer !== undefined) return;
     const delayMs = Math.max(0, state.nextRetryAtMs - now());
     try {
       state.retryTimer = runInBackgroundContext(() =>
         setTimer(() => {
           state.retryTimer = undefined;
-          if (closed) return Promise.resolve();
+          if (admissionStopped) return Promise.resolve();
           return runBackgroundTask(() => startRefresh(state));
         }, delayMs),
       );
@@ -1477,7 +1483,7 @@ export function createSkillQmdIndex(params: {
   }
 
   function startRefresh(state: SharedIndexState): Promise<void> {
-    if (closed || !state.agentIds.size) return Promise.resolve();
+    if (admissionStopped || !state.agentIds.size) return Promise.resolve();
     if (state.refreshing) return state.refreshing;
     const refreshing = runBackgroundTask(async () => {
       let revision: number;
@@ -1507,6 +1513,7 @@ export function createSkillQmdIndex(params: {
       readonly SnapshotSkill[] | Promise<readonly SnapshotSkill[]>,
     recoveryFingerprint?: string,
   ): void {
+    if (admissionStopped) return;
     const agent = agentState(agentId);
     const scheduling = runBackgroundTask(async () => {
       const requestedSkills = await resolveSkills();
@@ -1561,9 +1568,18 @@ export function createSkillQmdIndex(params: {
     });
   }
 
+  function stopAdmission(): void {
+    admissionStopped = true;
+    for (const state of indexes.values()) {
+      clearRetryTimer(state);
+      clearRetirementRetry(state);
+    }
+  }
+
   return {
+    stopAdmission,
     schedule(agentId, input) {
-      if (closed || params.readOnly) return;
+      if (params.readOnly) return;
       scheduleLocked(normalizeAgentId(agentId), () =>
         resolveSnapshotSkills(input.skills),
       );
@@ -1576,6 +1592,7 @@ export function createSkillQmdIndex(params: {
       visibleSkills,
       expansionContext,
     }) {
+      if (admissionStopped) return;
       await initialization;
       if (closed) return;
       const normalizedAgentId = normalizeAgentId(agentId);
@@ -1770,7 +1787,7 @@ export function createSkillQmdIndex(params: {
       return status === "ready" && !agent?.fingerprint ? "building" : status;
     },
     maintenance() {
-      if (closed || params.readOnly) return Promise.resolve();
+      if (admissionStopped || params.readOnly) return Promise.resolve();
       if (maintenanceWork) return maintenanceWork;
       const work = runBackgroundTask(async () => {
         await initialization;
@@ -1845,11 +1862,8 @@ export function createSkillQmdIndex(params: {
       return work;
     },
     async close() {
+      stopAdmission();
       closed = true;
-      for (const state of indexes.values()) {
-        clearRetryTimer(state);
-        clearRetirementRetry(state);
-      }
       await maintenanceWork;
       await initialization;
       await discoveryWork;

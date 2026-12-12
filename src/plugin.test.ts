@@ -304,16 +304,16 @@ describe("createPlugin", () => {
     );
   });
 
-  it("resolves the bundled OpenClaw root once during plugin initialization", async () => {
+  it("caches a successful bundled OpenClaw root probe per instance", async () => {
     const api = createApi();
 
     createPlugin(api).register(api);
 
-    const deps = createHookHandlersSpy.mock.calls[0]?.[0] as {
-      nativeBundledSkillsDir?: Promise<string | undefined>;
-    };
-    expect(deps.nativeBundledSkillsDir).toBeInstanceOf(Promise);
-    await expect(deps.nativeBundledSkillsDir).resolves.toBeDefined();
+    const { getNativeBundledSkillsDir } =
+      createHookHandlersSpy.mock.calls[0]![0];
+    const probe = getNativeBundledSkillsDir();
+    await expect(probe).resolves.toBe(process.env.OPENCLAW_BUNDLED_SKILLS_DIR);
+    expect(getNativeBundledSkillsDir()).toBe(probe);
   });
 
   it("keeps native skill roots stable without a package skill root across captured generations", async () => {
@@ -438,6 +438,155 @@ describe("createPlugin", () => {
     );
   });
 
+  it("preserves a published catalog on bundled-root probe EIO and recovers search on the next successful probe", async () => {
+    const gatewayRoot = path.join(stateDir, "openclaw");
+    const entry = path.join(gatewayRoot, "openclaw.mjs");
+    const bundledRoot = path.join(gatewayRoot, "skills");
+    const workspaceRoot = path.join(stateDir, "skills");
+    function writeSkill(root: string, name: string) {
+      const directory = path.join(root, name);
+      fs.mkdirSync(directory, { recursive: true });
+      fs.writeFileSync(
+        path.join(directory, "SKILL.md"),
+        `---\nname: ${name}\ndescription: Fixture\n---\nBody.`,
+      );
+    }
+    writeSkill(bundledRoot, "bundled-fixture");
+    writeSkill(workspaceRoot, "workspace-fixture");
+    fs.writeFileSync(
+      path.join(gatewayRoot, "package.json"),
+      '{"name":"openclaw"}',
+    );
+    fs.writeFileSync(entry, "");
+    vi.stubEnv("OPENCLAW_BUNDLED_SKILLS_DIR", undefined);
+    vi.spyOn(os, "homedir").mockReturnValue(path.join(stateDir, "home"));
+
+    const storeSearch = vi.fn(async () => []);
+    createSkillIndexSpy.mockImplementation((params) => {
+      params.createStore = async () => ({
+        update: async () => ({}),
+        embed: async () => ({ errors: 0 }),
+        getStatus: async () => ({ needsEmbedding: 0 }),
+        search: storeSearch,
+        close: async () => {},
+      });
+    });
+    const pluginConfig = {
+      qmd: {
+        indexRefreshIntervalSeconds: 0,
+        embedding: {
+          baseUrl: "https://fixture.invalid",
+          model: "fixture-embedding",
+          apiKey: "fixture",
+        },
+        expansion: {
+          baseUrl: "https://fixture.invalid",
+          model: "fixture-expansion",
+          apiKey: "fixture",
+        },
+      },
+    };
+    const mappingPath = path.join(
+      stateDir,
+      "plugins",
+      "skill-harness",
+      "qmd",
+      "skills",
+      "agents",
+      "main.json",
+    );
+
+    const originalArgv = process.argv;
+    process.argv = [originalArgv[0]!, entry, ...originalArgv.slice(2)];
+    try {
+      const healthy = createApi({ pluginConfig });
+      createPlugin(healthy).register(healthy);
+      const healthyIndex =
+        registerSkillToolsSpy.mock.calls.at(-1)![0].qmdSkillIndex;
+      await vi.waitFor(() =>
+        expect(healthyIndex.getStatus("main")).toBe("ready"),
+      );
+      const mapping = fs.readFileSync(mappingPath, "utf8");
+      expect(JSON.parse(mapping).allowedSkillNames).toEqual([
+        "bundled-fixture",
+        "workspace-fixture",
+      ]);
+      await [...disposers][0]!();
+
+      const readDirectory = fs.promises.readdir;
+      let failProbe = true;
+      let failedProbes = 0;
+      vi.spyOn(fs.promises, "readdir").mockImplementation((...args) => {
+        if (args[0] === bundledRoot && failProbe) {
+          failedProbes++;
+          return Promise.reject(
+            Object.assign(new Error("temporary I/O failure"), { code: "EIO" }),
+          );
+        }
+        return Reflect.apply(readDirectory, fs.promises, args);
+      });
+      const api = createApi({ pluginConfig });
+      createPlugin(api).register(api);
+      const { qmdSkillIndex, scheduleSkillSearchIndex } =
+        registerSkillToolsSpy.mock.calls.at(-1)![0];
+      const schedule = vi.spyOn(qmdSkillIndex, "schedule");
+      const qmdSearch = vi.spyOn(qmdSkillIndex, "search");
+      await scheduleSkillSearchIndex("main");
+      expect(failedProbes).toBeGreaterThan(0);
+      expect(schedule).not.toHaveBeenCalled();
+      expect(fs.readFileSync(mappingPath, "utf8")).toBe(mapping);
+
+      const [searchFactory] = api.registerTool.mock.calls.find(
+        ([, options]) => options.name === "skill_search",
+      )!;
+      const searchTool = searchFactory.create({ agentId: "main" });
+      const probeCount = failedProbes;
+      const degraded = await searchTool.execute("search", {
+        query: "workspace-fixture",
+        show_related: false,
+      });
+      expect(degraded.details).toMatchObject({
+        success: true,
+        degraded: "index-unavailable",
+        skills: [expect.objectContaining({ name: "workspace-fixture" })],
+      });
+      expect(failedProbes).toBe(probeCount + 1);
+      expect(qmdSearch).not.toHaveBeenCalled();
+      expect(fs.readFileSync(mappingPath, "utf8")).toBe(mapping);
+
+      failProbe = false;
+      writeSkill(bundledRoot, "new-bundled-fixture");
+      await scheduleSkillSearchIndex("main");
+      await vi.waitFor(() => {
+        expect(
+          JSON.parse(fs.readFileSync(mappingPath, "utf8")).allowedSkillNames,
+        ).toEqual([
+          "bundled-fixture",
+          "new-bundled-fixture",
+          "workspace-fixture",
+        ]);
+        expect(qmdSkillIndex.getStatus("main")).toBe("ready");
+      });
+      const recovered = await searchTool.execute("search", {
+        query: "new-bundled-fixture",
+        show_related: false,
+      });
+      expect(recovered.details).toMatchObject({
+        success: true,
+        skills: expect.arrayContaining([
+          expect.objectContaining({
+            name: "new-bundled-fixture",
+            source: "bundled",
+          }),
+        ]),
+      });
+      expect(recovered.details).not.toHaveProperty("degraded");
+      expect(storeSearch).toHaveBeenCalled();
+    } finally {
+      process.argv = originalArgv;
+    }
+  });
+
   it("disposes failed QMD workers and their retries through fixture teardown", async ({
     onTestFinished,
   }) => {
@@ -551,101 +700,170 @@ describe("createPlugin", () => {
     }
   });
 
-  it("refreshes QMD in the current instance context and drains pending discovery before shutdown closes stores", async () => {
-    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-    const context = new AsyncLocalStorage<{
-      request?: string;
-      registry: string;
-    }>();
-    let registry = "initial";
-    let blockDiscovery = false;
-    let release: (() => void) | undefined;
-    const blocked = new Promise<{ skills: never[]; complete: boolean }>(
-      (resolve) => {
-        release = () => resolve({ skills: [], complete: true });
-      },
-    );
-    const observations: unknown[] = [];
-    const list = vi
-      .spyOn(skills, "scanAvailableSkills")
-      .mockImplementation(async () => {
-        observations.push(context.getStore());
-        return blockDiscovery ? blocked : { skills: [], complete: true };
-      });
-    vi.spyOn(skillRoots, "resolveOpenClawBundledSkillsDir").mockResolvedValue(
-      undefined,
-    );
-    const timers = vi.spyOn(globalThis, "setTimeout");
-    const onDispose = vi.fn();
-    const admitted: unknown[] = [];
-    const api = createApi({
-      pluginConfig: { qmd: { indexRefreshIntervalSeconds: 300 } },
-      lifecycle: {
-        registerRuntimeLifecycle: vi.fn(),
-        onDispose,
-        runInBackgroundContext: (run) => {
-          const result = context.run({ registry }, run);
-          admitted.push(result);
-          return result;
+  it.each(["gateway_stop", "onDispose"] as const)(
+    "stops QMD retries at %s while draining pending discovery in the current instance context",
+    async (entrypoint) => {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      const context = new AsyncLocalStorage<{
+        request?: string;
+        registry: string;
+      }>();
+      let registry = "initial";
+      let blockDiscovery = false;
+      let release!: () => void;
+      const blocked = new Promise<{ skills: never[]; complete: boolean }>(
+        (resolve) => {
+          release = () => resolve({ skills: [], complete: true });
         },
-      },
-    });
-    context.run({ request: "registration", registry: "request" }, () =>
-      createPlugin(api).register(api),
-    );
-    const deps = createHookHandlersSpy.mock.calls[0][0];
-    const close = vi.spyOn(deps.qmdSkillIndex, "close");
-    const schedule = vi
-      .spyOn(deps.qmdSkillIndex, "schedule")
-      .mockImplementation(() => {});
-    await vi.waitFor(() => expect(list).toHaveBeenCalledOnce());
-    expect(observations).toEqual([{ registry: "initial" }]);
-    expect(
-      admitted.some(
-        (result) =>
-          typeof result === "object" && result !== null && "unref" in result,
-      ),
-    ).toBe(true);
-    schedule.mockClear();
-    registry = "replacement";
-    const parameters = createSkillIndexSpy.mock.calls[0]![0];
-    expect(
-      context.run({ request: "expired", registry: "request" }, () =>
-        parameters.runInBackgroundContext(() => context.getStore()),
-      ),
-    ).toEqual({ registry: "replacement" });
-    blockDiscovery = true;
-    const timerCallIndex = timers.mock.calls.findIndex(
-      ([, delay]) => delay === 300_000,
-    );
-    const callback = timers.mock.calls[
-      timerCallIndex
-    ]![0] as () => Promise<void>;
-    clearTimeout(timers.mock.results[timerCallIndex]!.value);
-    const refresh = context.run(
-      { request: "expired", registry: "request" },
-      callback,
-    );
-    await vi.waitFor(() => expect(list).toHaveBeenCalledTimes(2));
-    expect(observations.at(-1)).toEqual({ registry: "replacement" });
-    const stop = api.on.mock.calls.find(
-      ([name]) => name === "gateway_stop",
-    )![1] as () => Promise<void>;
-    let stopped = false;
-    const stopping = stop().then(() => {
-      stopped = true;
-    });
-    await Promise.resolve();
-    expect(stopped).toBe(false);
-    expect(close).not.toHaveBeenCalled();
-    release!();
-    await Promise.all([refresh, stopping]);
-    expect(schedule).not.toHaveBeenCalled();
-    expect(close).toHaveBeenCalledOnce();
-    await onDispose.mock.calls[0][0]();
-    expect(close).toHaveBeenCalledOnce();
-    expect(vi.getTimerCount()).toBe(0);
-  });
+      );
+      const observations: unknown[] = [];
+      const list = vi
+        .spyOn(skills, "scanAvailableSkills")
+        .mockImplementation(async () => {
+          observations.push(context.getStore());
+          return blockDiscovery ? blocked : { skills: [], complete: true };
+        });
+      vi.spyOn(skillRoots, "resolveOpenClawBundledSkillsDir").mockResolvedValue(
+        undefined,
+      );
+      const closeRetiredStore = vi
+        .fn()
+        .mockResolvedValue(undefined)
+        .mockRejectedValueOnce(new Error("fixture retirement failure"));
+      const createStore = vi
+        .fn()
+        .mockRejectedValue(new Error("fixture refresh failure"))
+        .mockResolvedValueOnce({
+          update: async () => ({}),
+          embed: async () => ({ errors: 0 }),
+          getStatus: async () => ({ needsEmbedding: 0 }),
+          close: closeRetiredStore,
+        });
+      createSkillIndexSpy.mockImplementation((params) => {
+        params.createStore = createStore;
+        params.nowMs = () => 1_000;
+      });
+      const timers = vi.spyOn(globalThis, "setTimeout");
+      const onDispose = vi.fn();
+      const admitted: unknown[] = [];
+      const api = createApi({
+        pluginConfig: {
+          qmd: {
+            indexRefreshIntervalSeconds: 300,
+            embedding: {
+              baseUrl: "https://fixture.invalid",
+              model: "fixture-embedding",
+              apiKey: "fixture",
+            },
+            expansion: {
+              baseUrl: "https://fixture.invalid",
+              model: "fixture-expansion",
+              apiKey: "fixture",
+            },
+          },
+        },
+        lifecycle: {
+          registerRuntimeLifecycle: vi.fn(),
+          onDispose,
+          runInBackgroundContext: (run) => {
+            const result = context.run({ registry }, run);
+            admitted.push(result);
+            return result;
+          },
+        },
+      });
+      context.run({ request: "registration", registry: "request" }, () =>
+        createPlugin(api).register(api),
+      );
+      const deps = createHookHandlersSpy.mock.calls[0][0];
+      const close = vi.spyOn(deps.qmdSkillIndex, "close");
+      const schedule = vi.spyOn(deps.qmdSkillIndex, "schedule");
+      await vi.waitFor(() => {
+        expect(deps.qmdSkillIndex.getStatus("main")).toBe("ready");
+      });
+      expect(list).toHaveBeenCalledOnce();
+      expect(observations).toEqual([{ registry: "initial" }]);
+      expect(
+        admitted.some(
+          (result) =>
+            typeof result === "object" && result !== null && "unref" in result,
+        ),
+      ).toBe(true);
+
+      const root = path.join(stateDir, "skills");
+      const location = path.join(root, "fixture", "SKILL.md");
+      fs.mkdirSync(path.dirname(location), { recursive: true });
+      fs.writeFileSync(
+        location,
+        "---\nname: fixture\ndescription: Fixture\n---\nBody.",
+      );
+      deps.qmdSkillIndex.schedule("main", {
+        skills: [{ name: "fixture", description: "Fixture", location }],
+        sourceRoots: [root],
+      });
+      await vi.waitFor(() => {
+        expect(deps.qmdSkillIndex.getStatus("main")).toBe("failed");
+        expect(closeRetiredStore).toHaveBeenCalledOnce();
+        expect(
+          timers.mock.calls.filter(([, delay]) => delay === 5_000),
+        ).toHaveLength(2);
+      });
+      expect(createStore).toHaveBeenCalledTimes(2);
+      schedule.mockClear();
+      registry = "replacement";
+      const parameters = createSkillIndexSpy.mock.calls[0]![0];
+      expect(
+        context.run({ request: "expired", registry: "request" }, () =>
+          parameters.runInBackgroundContext(() => context.getStore()),
+        ),
+      ).toEqual({ registry: "replacement" });
+      blockDiscovery = true;
+      const timerCallIndex = timers.mock.calls.findIndex(
+        ([, delay]) => delay === 300_000,
+      );
+      const callback = timers.mock.calls[
+        timerCallIndex
+      ]![0] as () => Promise<void>;
+      clearTimeout(timers.mock.results[timerCallIndex]!.value);
+      const refresh = context.run(
+        { request: "expired", registry: "request" },
+        callback,
+      );
+      try {
+        await vi.waitFor(() => expect(list).toHaveBeenCalledTimes(2));
+        expect(observations.at(-1)).toEqual({ registry: "replacement" });
+        expect(vi.getTimerCount()).toBe(2);
+        const stop =
+          entrypoint === "onDispose"
+            ? onDispose.mock.calls[0]![0]
+            : api.on.mock.calls.find(([name]) => name === "gateway_stop")![1];
+        let stopped = false;
+        const admissionCount = admitted.length;
+        const stopping = stop().then(() => {
+          stopped = true;
+        });
+        expect(vi.getTimerCount()).toBe(0);
+        await vi.advanceTimersByTimeAsync(10_000);
+        expect(stopped).toBe(false);
+        expect(close).not.toHaveBeenCalled();
+        expect(createStore).toHaveBeenCalledTimes(2);
+        expect(closeRetiredStore).toHaveBeenCalledOnce();
+        expect(admitted).toHaveLength(admissionCount);
+        expect(schedule).not.toHaveBeenCalled();
+        release();
+        await Promise.all([refresh, stopping]);
+        expect(closeRetiredStore).toHaveBeenCalledTimes(2);
+        expect(schedule).not.toHaveBeenCalled();
+        expect(close).toHaveBeenCalledOnce();
+        await onDispose.mock.calls[0]![0]();
+        expect(close).toHaveBeenCalledOnce();
+        expect(vi.getTimerCount()).toBe(0);
+      } finally {
+        release();
+        await refresh;
+      }
+    },
+  );
 
   it("continues recurring maintenance after a refresh fails", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });

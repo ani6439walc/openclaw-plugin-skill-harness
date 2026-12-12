@@ -20,6 +20,11 @@ function readSkillLoadConfig(
   return load as Record<string, unknown>;
 }
 
+function isMissingPathError(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException | undefined)?.code;
+  return code === "ENOENT" || code === "ENOTDIR";
+}
+
 async function isSkillsDirectory(directory: string): Promise<boolean> {
   try {
     const entries = await fs.readdir(directory, { withFileTypes: true });
@@ -40,15 +45,17 @@ async function isSkillsDirectory(directory: string): Promise<boolean> {
               try {
                 await fs.access(path.join(directory, entry.name, "SKILL.md"));
                 return true;
-              } catch {
-                return false;
+              } catch (error) {
+                if (isMissingPathError(error)) return false;
+                throw error;
               }
             }),
         )
       ).some(Boolean)
     );
-  } catch {
-    return false;
+  } catch (error) {
+    if (isMissingPathError(error)) return false;
+    throw error;
   }
 }
 
@@ -93,22 +100,29 @@ export async function resolveOpenClawBundledSkillsDir(
   const gatewaySkillsDir = packageRoot
     ? path.join(packageRoot, "skills")
     : undefined;
+  // A failed probe cannot establish absence. The dependency may be a different installation.
   if (gatewaySkillsDir && (await isSkillsDirectory(gatewaySkillsDir))) {
     return gatewaySkillsDir;
   }
 
+  let packageEntry: string;
   try {
-    const packageSkillsDir = path.join(
-      path.dirname(require.resolve("openclaw")),
-      "..",
-      "skills",
-    );
-    return (await isSkillsDirectory(packageSkillsDir))
-      ? packageSkillsDir
-      : undefined;
-  } catch {
-    return;
+    packageEntry = require.resolve("openclaw");
+  } catch (error) {
+    if (
+      (error as NodeJS.ErrnoException | undefined)?.code === "MODULE_NOT_FOUND"
+    )
+      return;
+    throw error;
   }
+  const packageSkillsDir = path.join(
+    path.dirname(packageEntry),
+    "..",
+    "skills",
+  );
+  return (await isSkillsDirectory(packageSkillsDir))
+    ? packageSkillsDir
+    : undefined;
 }
 
 export function resolveSkillIndexCacheTtlMs(config: unknown): number {
@@ -128,7 +142,7 @@ export function resolveSkillIndexCacheTtlMs(config: unknown): number {
 function pushRoot(
   roots: SkillRoot[],
   seen: Set<string>,
-  rootPath: string | undefined,
+  rootPath: string | null | undefined,
   source: SkillSource,
 ): void {
   if (!rootPath) return;
@@ -142,7 +156,7 @@ export function resolveSkillRoots(params: {
   api: OpenClawPluginApi;
   agentId: string;
   bundledSkillsDir?: string;
-  nativeBundledSkillsDir?: string;
+  nativeBundledSkillsDir?: string | null;
   sharedRoots?: readonly string[];
   homeDir?: string;
 }): SkillRoot[] {
@@ -153,10 +167,6 @@ export function resolveSkillRoots(params: {
     params.agentId,
     process.env,
   );
-  const nativeBundledSkillsDir =
-    params.nativeBundledSkillsDir === ""
-      ? undefined
-      : params.nativeBundledSkillsDir;
   const bundledSkillsDir =
     params.bundledSkillsDir === "" ? undefined : params.bundledSkillsDir;
   const roots: SkillRoot[] = [];
@@ -188,7 +198,7 @@ export function resolveSkillRoots(params: {
     pushRoot(roots, seen, sharedRoot, "shared");
   }
   pushRoot(roots, seen, path.join(stateDir, "plugin-skills"), "plugin");
-  pushRoot(roots, seen, nativeBundledSkillsDir, "bundled");
+  pushRoot(roots, seen, params.nativeBundledSkillsDir, "bundled");
   pushRoot(roots, seen, bundledSkillsDir, "plugin");
 
   return roots;

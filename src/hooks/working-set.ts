@@ -9,7 +9,7 @@ import type { HookDeps } from "./types.js";
 export function createWorkingSetContext(deps: HookDeps) {
   const { api } = deps;
   const bundledSkillsDir = deps.bundledSkillsDir;
-  const nativeBundledSkillsDir = deps.nativeBundledSkillsDir;
+  const getNativeBundledSkillsDir = deps.getNativeBundledSkillsDir;
   const sharedRoots = () => deps.getSharedRoots?.() ?? [];
   async function resolveWorkingSetContext(
     agentId: string,
@@ -29,6 +29,7 @@ export function createWorkingSetContext(deps: HookDeps) {
         }
       }
 
+      const nativeBundledSkillsDir = await getNativeBundledSkillsDir?.();
       let explicitSkills: Awaited<ReturnType<typeof resolveAvailableSkills>> =
         [];
       try {
@@ -36,7 +37,7 @@ export function createWorkingSetContext(deps: HookDeps) {
           api,
           agentId,
           bundledSkillsDir,
-          nativeBundledSkillsDir: await nativeBundledSkillsDir,
+          nativeBundledSkillsDir,
           sharedRoots: sharedRoots(),
           skillNames: workingSetSkillNames,
         });
@@ -58,7 +59,7 @@ export function createWorkingSetContext(deps: HookDeps) {
             usageStats: {},
             agentId,
             bundledSkillsDir,
-            nativeBundledSkillsDir: await nativeBundledSkillsDir,
+            nativeBundledSkillsDir,
             sharedRoots: sharedRoots(),
             source,
           });

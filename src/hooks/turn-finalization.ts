@@ -157,7 +157,7 @@ export function createTurnFinalization({
     deps.reviewLogWriter ??
     new IntentReviewLogWriter(deps.dataRoot ?? packageRoot);
   const bundledSkillsDir = deps.bundledSkillsDir;
-  const nativeBundledSkillsDir = deps.nativeBundledSkillsDir;
+  const getNativeBundledSkillsDir = deps.getNativeBundledSkillsDir;
   const sharedRoots = () => deps.getSharedRoots?.() ?? [];
   const observedAttempts = new Map<string, Map<string, ObservedAttempt>>();
   const maxObservedAttempts = 4096;
@@ -197,7 +197,8 @@ export function createTurnFinalization({
         ]),
       ];
       try {
-        const resolvedNativeBundledSkillsDir = await nativeBundledSkillsDir;
+        const resolvedNativeBundledSkillsDir =
+          await getNativeBundledSkillsDir?.();
         const knownRoots =
           typeof api.runtime?.agent?.resolveAgentWorkspaceDir === "function"
             ? resolveSkillRoots({

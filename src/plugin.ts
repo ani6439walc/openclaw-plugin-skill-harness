@@ -185,7 +185,20 @@ export function createPlugin(
         backgroundWork.add(settled);
         return settled;
       };
-      const nativeBundledSkillsDir = resolveOpenClawBundledSkillsDir();
+      let bundledSkillsProbe: Promise<string | undefined | null> | undefined;
+      const getNativeBundledSkillsDir = () =>
+        (bundledSkillsProbe ??= resolveOpenClawBundledSkillsDir().catch(
+          (error: unknown) => {
+            bundledSkillsProbe = undefined;
+            logger.warn(
+              formatErrorDiagnostic(
+                "bundled OpenClaw skill root probe failed",
+                error,
+              ),
+            );
+            return null;
+          },
+        ));
       const activeAgentIds = (): string[] | undefined => {
         try {
           return activeAgentIdsFromConfig(
@@ -233,7 +246,8 @@ export function createPlugin(
         knownAgentIds.add(normalizedAgentId);
         return runBackgroundTask(async () => {
           try {
-            const resolvedNativeBundledSkillsDir = await nativeBundledSkillsDir;
+            const resolvedNativeBundledSkillsDir =
+              await getNativeBundledSkillsDir();
             if (disposed) return;
             if (
               automatic &&
@@ -335,6 +349,7 @@ export function createPlugin(
       const stopBackgroundWork = (): Promise<void> => {
         if (stopping) return stopping;
         disposed = true;
+        qmdSkillIndex.stopAdmission();
         unregisterContributor?.();
         unregisterContributor = undefined;
         if (!backgroundAbortController.signal.aborted) {
@@ -391,7 +406,7 @@ export function createPlugin(
         turnAssociations,
         getWorkingSetSkills,
         qmdSkillIndex,
-        nativeBundledSkillsDir,
+        getNativeBundledSkillsDir,
         getSharedRoots: () => config.skills.sharedRoots,
         dataRoot,
       };
@@ -439,7 +454,7 @@ export function createPlugin(
         reviewToolRegistry,
         qmdSkillIndex,
         scheduleSkillSearchIndex,
-        nativeBundledSkillsDir: deps.nativeBundledSkillsDir,
+        getNativeBundledSkillsDir,
         getSharedRoots: () => config.skills.sharedRoots,
         getSearchConfig: () => refreshLiveConfigFromRuntime().skills.search,
       });
