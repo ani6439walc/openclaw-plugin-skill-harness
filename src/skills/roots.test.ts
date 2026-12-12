@@ -7,7 +7,7 @@ import {
   resolveSkillIndexCacheTtlMs,
   resolveSkillRoots,
 } from "./roots.js";
-import type { OpenClawPluginApi } from "../../api.js";
+import type { OpenClawPluginApi } from "../api.js";
 
 function createApi(params: {
   stateDir: string;

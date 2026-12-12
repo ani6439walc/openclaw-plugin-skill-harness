@@ -28,8 +28,6 @@ const relationChange = {
   dedupeKey: "relation-change",
   summary: "Preserve a useful relation",
   evidence: ["Both endpoint documents were read"],
-  correctionGoal: "Connect complementary procedures",
-  suggestedChange: "Create the declared relation",
 };
 
 function relationLog(
@@ -53,7 +51,6 @@ function relationLog(
         ...receipt,
       },
     },
-    reviewedSkillEpochs: {},
   };
 }
 
@@ -307,26 +304,18 @@ describe("review log", () => {
     ).toThrow();
   });
 
-  it("rejects retired native skill epochs", () => {
-    expect(() =>
-      parseReviewLog({
-        schemaVersion: 9,
-        createdAt: "2026-06-11T00:00:00.000Z",
-        updatedAt: "2026-06-11T00:00:00.000Z",
-        processedEvents: {},
-        reviewedSkillEpochs: {
-          ["a".repeat(64)]: {
-            agentId: "main",
-            skillName: "skill-harness",
-            source: "native",
-            reason: "low-adoption",
-            completedAt: "2026-06-11T00:00:00.000Z",
-            outcome: "nofinding",
-            eventId: "event",
-          },
-        },
-      }),
-    ).toThrow();
+  it("strips retired fields from persisted v9 change receipts", () => {
+    const fixture = relationLog({
+      ...relationChange,
+      correctionGoal: "Legacy rationale",
+      suggestedChange: "Legacy suggestion",
+    });
+    const parsed = parseReviewLog({ ...fixture, reviewedSkillEpochs: {} });
+    expect(parsed).not.toHaveProperty("reviewedSkillEpochs");
+    const change = Object.values(parsed.processedEvents)[0]?.changes?.[0];
+    expect(change).toMatchObject(relationChange);
+    expect(change).not.toHaveProperty("correctionGoal");
+    expect(change).not.toHaveProperty("suggestedChange");
   });
 
   it.each([7, 8, 10])("rejects unsupported log version %i", (schemaVersion) => {

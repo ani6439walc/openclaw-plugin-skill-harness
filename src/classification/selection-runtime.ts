@@ -1,7 +1,7 @@
 import type { DecisionBatch } from "openclaw/plugin-sdk/decisions";
 import { resolveAgentConfig } from "openclaw/plugin-sdk/agent-scope-runtime";
-import type { OpenClawPluginApi } from "../../api.js";
-import { logger } from "../../api.js";
+import type { OpenClawConfig, OpenClawPluginApi } from "../api.js";
+import { logger } from "../api.js";
 
 const hostUnavailableReasons = new Set<string>([
   "credentials-unavailable",
@@ -18,16 +18,14 @@ const hostUnavailableReasons = new Set<string>([
   "deadline",
 ]);
 
-export function selectDecisionRoute(
-  agentModel: unknown,
-  getGlobalModel: () => unknown,
-): "host" | "legacy" {
-  if (typeof agentModel === "string")
-    return agentModel.trim() ? "host" : "legacy";
-  const globalModel = getGlobalModel();
-  return typeof globalModel === "string" && globalModel.trim()
-    ? "host"
-    : "legacy";
+export function hasHostDecisionModel(
+  config: OpenClawConfig | undefined,
+  agentId: string,
+): boolean {
+  const agent = config && resolveAgentConfig(config, agentId)?.decisionModel;
+  const model =
+    typeof agent === "string" ? agent : config?.agents?.defaults?.decisionModel;
+  return typeof model === "string" && model.trim().length > 0;
 }
 
 /** Check finite data before serialization, without invoking evidence getters. */
@@ -100,7 +98,6 @@ type SelectionParams = {
   rubricVersion?: string;
   assertCurrent?: () => void;
   assertActive?: () => void;
-  legacy?: () => Promise<unknown>;
 };
 
 export async function evaluateSelection(
@@ -125,22 +122,16 @@ export async function evaluateSelectionWithOutcome(
       logger.warn("selection unavailable reason=unsupported-input");
       return { status: "fallback", reason: "unavailable" };
     }
-    const config = params.api.config;
-    const route = selectDecisionRoute(
-      resolveAgentConfig(config, params.agentId)?.decisionModel,
-      () => config.agents?.defaults?.decisionModel,
-    );
-    assertActive();
-    if (route === "legacy") {
-      if (!params.legacy) {
-        logger.warn("selection unavailable route=legacy reason=not-configured");
-        return { status: "fallback", reason: "unavailable" };
-      }
-      const result = await params.legacy();
-      assertActive();
-      return { status: "ok", result };
+    const decisions = params.api.runtime?.decisions;
+    if (
+      !hasHostDecisionModel(params.api.config, params.agentId) ||
+      !decisions?.evaluate
+    ) {
+      logger.warn("selection unavailable route=host reason=not-configured");
+      return { status: "fallback", reason: "unavailable" };
     }
-    const outcome = await params.api.runtime.decisions.evaluate(params.batch, {
+    assertActive();
+    const outcome = await decisions.evaluate(params.batch, {
       agentId: params.agentId,
       purpose: params.purpose ?? "skill-harness.unified-selection",
       rubricVersion: params.rubricVersion ?? "2",

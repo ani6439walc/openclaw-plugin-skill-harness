@@ -1,7 +1,6 @@
 import * as fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { DatabaseSync } from "node:sqlite";
 import { createHash } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
 vi.mock("node:fs", { spy: true });
@@ -18,7 +17,7 @@ import {
   relationGraphPath,
 } from "./relation-graph.js";
 import { registerRelationSource } from "./relation-sources.js";
-import type { OpenClawPluginApi } from "../../api.js";
+import type { OpenClawPluginApi } from "../api.js";
 import type { SkillQmdIndex } from "../qmd/skill-index.js";
 
 function createApi(
@@ -101,7 +100,35 @@ function writeStats(
     "stats.json",
   );
   fs.mkdirSync(path.dirname(statsFile), { recursive: true });
-  fs.writeFileSync(statsFile, JSON.stringify({ schemaVersion: 7, skills }));
+  fs.writeFileSync(
+    statsFile,
+    JSON.stringify({
+      schemaVersion: 7,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      skills: Object.fromEntries(
+        Object.entries(skills).map(([name, totals]) => [
+          name,
+          {
+            intentMatchedTurns: 0,
+            adoptedTurns: 0,
+            ...totals,
+          },
+        ]),
+      ),
+      daily: {
+        [new Date().toISOString().slice(0, 10)]: {
+          skills: Object.fromEntries(
+            Object.entries(skills).map(([name, totals]) => [
+              name,
+              "last7DaysUsage" in totals ? totals.last7DaysUsage : 0,
+            ]),
+          ),
+        },
+      },
+      processedEvents: {},
+    }),
+  );
 }
 
 async function runTool(tool: unknown, params: Record<string, unknown>) {
@@ -363,6 +390,7 @@ describe("registerSkillTools", () => {
         query: "react ui",
         limit: 20,
         includeEvidence: true,
+        visibleSkills: expect.any(Array),
         expansionContext: expect.stringContaining(
           "Detected candidate skill terms in user query:\nreact",
         ),
@@ -537,6 +565,7 @@ describe("registerSkillTools", () => {
         query: "react",
         limit: 20,
         includeEvidence: true,
+        visibleSkills: expect.any(Array),
         expansionContext: expect.stringContaining(
           "Detected candidate skill terms in user query:\nreact",
         ),
@@ -639,7 +668,8 @@ describe("registerSkillTools", () => {
       runTool(analystTools.get("skill_view"), { name: "main-only" }),
     ).resolves.toMatchObject({
       success: false,
-      available_skills: expect.arrayContaining(["analyst-only"]),
+      suggested_skills: expect.any(Array),
+      hint: expect.any(String),
     });
   });
 
@@ -648,13 +678,14 @@ describe("registerSkillTools", () => {
     const workspaceDir = path.join(tmp, "workspace");
     const api = createApi(path.join(tmp, "state"), workspaceDir);
     writeSkill(workspaceDir);
+    const today = new Date().toISOString();
     writeStats(path.join(tmp, "state"), {
       writer: {
         usageTurns: 3,
         intentMatchedTurns: 5,
         adoptedTurns: 2,
         adoptionRate: 0.4,
-        lastUsedAt: "2026-07-01T00:00:00.000Z",
+        lastUsedAt: today,
         last7DaysUsage: 1,
         lifecycle: "active",
         needsReview: true,
@@ -695,7 +726,7 @@ describe("registerSkillTools", () => {
             intent_matched_turns: 5,
             adopted_turns: 2,
             adoption_rate: 0.4,
-            last_used_at: "2026-07-01T00:00:00.000Z",
+            last_used_at: today,
             last_7_days_usage: 1,
             lifecycle: "active",
             needs_review: true,
@@ -1556,31 +1587,15 @@ describe("registerSkillTools", () => {
     }
   });
 
-  it("records skill usage into state openclaw.sqlite when skill_view is called", async () => {
+  it("attributes only complete non-Review loads through the host SDK", async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "skill-tools-db-"));
     const stateDir = path.join(tmp, "state");
     const workspaceDir = path.join(tmp, "workspace");
     const api = createApi(stateDir, workspaceDir);
     writeSkill(workspaceDir);
 
-    const innerStateDir = path.join(stateDir, "state");
-    fs.mkdirSync(innerStateDir, { recursive: true });
-    const dbPath = path.join(innerStateDir, "openclaw.sqlite");
-    const db = new DatabaseSync(dbPath);
-    db.exec(`
-      CREATE TABLE skill_usage (
-        skill_file TEXT NOT NULL PRIMARY KEY,
-        skill_key TEXT NOT NULL,
-        skill_name TEXT NOT NULL,
-        skill_source TEXT NOT NULL,
-        first_used_at_ms INTEGER NOT NULL,
-        last_used_at_ms INTEGER NOT NULL,
-        use_count INTEGER NOT NULL,
-        last_agent_id TEXT
-      ) STRICT;
-    `);
-    db.close();
-
+    const recordUsed = vi.fn().mockReturnValue(true);
+    api.runtime.skills = { recordUsed } as typeof api.runtime.skills;
     const registry = createReviewToolRegistry();
     registerSkillTools(api, {
       reviewToolRegistry: registry,
@@ -1613,9 +1628,7 @@ describe("registerSkillTools", () => {
         reason: "relation-review-unavailable",
       },
     });
-    const before = new DatabaseSync(dbPath);
-    expect(before.prepare("SELECT * FROM skill_usage").all()).toHaveLength(0);
-    before.close();
+    expect(recordUsed).not.toHaveBeenCalled();
     await run.close();
     await expect(
       runTool(reviewTools.get("skill_view"), { name: "writer" }),
@@ -1631,19 +1644,34 @@ describe("registerSkillTools", () => {
     await expect(
       runTool(invalidTools.get("skill_view"), { name: "writer" }),
     ).rejects.toThrow("invalid-review-tool-binding");
-    await runTool(tools.get("skill_view"), { name: "writer" });
-
-    const checkDb = new DatabaseSync(dbPath);
-    const rows = checkDb.prepare("SELECT * FROM skill_usage").all() as any[];
-    expect(rows).toHaveLength(1);
-    expect(rows[0]).toMatchObject({
-      skill_key: "writer",
-      skill_name: "writer",
-      skill_source: "workspace",
-      use_count: 1,
-      last_agent_id: "main",
+    const reference = path.join(workspaceDir, "skills", "writer", "guide.md");
+    fs.writeFileSync(reference, "Fixture guide");
+    await expect(
+      runTool(tools.get("skill_view"), {
+        name: "writer",
+        file_path: "guide.md",
+      }),
+    ).resolves.toEqual({
+      success: true,
+      name: "writer",
+      file: "guide.md",
+      content: "Fixture guide",
+      file_type: ".md",
+      related_skills: [],
     });
-    checkDb.close();
+    expect(recordUsed).not.toHaveBeenCalled();
+    await runTool(tools.get("skill_view"), { name: "writer" });
+    expect(recordUsed).toHaveBeenCalledExactlyOnceWith({
+      skillFile: path.join(workspaceDir, "skills", "writer", "SKILL.md"),
+      skillName: "writer",
+      skillSource: "workspace",
+    });
+    recordUsed.mockImplementation(() => {
+      throw new Error("Unavailable");
+    });
+    await expect(
+      runTool(tools.get("skill_view"), { name: "writer" }),
+    ).resolves.toMatchObject({ success: true });
 
     fs.rmSync(tmp, { recursive: true, force: true });
   });

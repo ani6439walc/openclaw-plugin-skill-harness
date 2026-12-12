@@ -1,4 +1,9 @@
-import { indentXmlLines } from "../xml-format.js";
+function indentXmlLines(value: string): string {
+  return value
+    .split("\n")
+    .map((line) => (line.trim() ? "  " + line : ""))
+    .join("\n");
+}
 import type { ReviewSnapshot } from "./types.js";
 
 function escapeSnapshotText(value: unknown): string {

@@ -1,11 +1,6 @@
 import { describe, it, expect } from "vitest";
 import * as classification from "./index.js";
-import {
-  buildRoutingContext,
-  formatWorkingSetSkills,
-  formatInputMatchedSkills,
-  formatMatchedSkills,
-} from "./prompts.js";
+import { buildRoutingContext, formatWorkingSetSkills } from "./prompts.js";
 
 describe("conversation context prompt serialization", () => {
   it("does not expose retired domain-wide candidate renderers", () => {
@@ -128,17 +123,6 @@ describe("buildRoutingContext", () => {
       "</skill_harness_plugin>",
     ]);
   });
-
-  it("falls back to input-matched skills when no matched list is provided", () => {
-    const skill = { name: "input", location: "/private", description: "" };
-    expect(buildRoutingContext({ inputMatchedSkills: [skill] })).toBe(
-      buildRoutingContext({ matchedSkills: [skill] }),
-    );
-    expect(
-      buildRoutingContext({ matchedSkills: [], inputMatchedSkills: [skill] }),
-    ).toBe("");
-    expect(buildRoutingContext({})).toBe("");
-  });
 });
 
 const skills = [
@@ -146,11 +130,7 @@ const skills = [
   { name: "docs", location: "/private/docs", description: "Read the docs." },
 ];
 
-describe.each([
-  formatMatchedSkills,
-  formatInputMatchedSkills,
-  formatWorkingSetSkills,
-])("skill list rendering", (format) => {
+describe.each([formatWorkingSetSkills])("skill list rendering", (format) => {
   it("escapes and flattens names and descriptions without leaking paths", () => {
     const output = format([
       {
@@ -164,13 +144,6 @@ describe.each([
     ]);
     expect(output).not.toContain("/private");
   });
-});
-
-it("renders matched skill names with an optional description", () => {
-  for (const format of [formatMatchedSkills, formatInputMatchedSkills]) {
-    expect(format(skills)).toBe("- bare\n- docs: Read the docs.");
-    expect(format([])).toBe("");
-  }
 });
 
 it("renders the working set as a list under its loading instruction", () => {

@@ -1,14 +1,24 @@
-import { DEFAULT_SKILL_SEARCH } from "../config.js";
+import { DEFAULT_SKILL_SEARCH, resolveConfig } from "../config.js";
 import { createServer, type Server } from "node:http";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
+import { promises as fs } from "node:fs";
 import { stat } from "node:fs/promises";
-import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import {
+  mkdtemp,
+  mkdir,
+  readdir,
+  readFile,
+  rm,
+  writeFile,
+} from "node:fs/promises";
+import os, { tmpdir } from "node:os";
 import { scheduler } from "node:timers/promises";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createStore, type QMDStore, type StoreOptions } from "@wei840222/qmd";
+import { ctx, fixture as promptFixture } from "../hooks/prompt.test-helper.js";
+import { clearSkillIndexCache } from "../skills/index.js";
 import type { AvailableSkill } from "../skills/types.js";
 import type { ResolvedQmdConfig } from "../types.js";
 import { createSkillQmdIndex } from "./skill-index.js";
@@ -483,7 +493,283 @@ describe("createSkillQmdIndex real QMD integration", () => {
     }
   });
 
-  it("incrementally embeds changed documents in one SQLite and lazy-opens it after restart", async () => {
+  it("keeps the published mapping through a scanner EIO and recovers body-only routing", async () => {
+    const fixture = await createEmbeddingFixture();
+    const dataRoot = await mkdtemp(path.join(tmpdir(), "qmd-routing-catalog-"));
+    roots.push(dataRoot);
+    const query = "copperfieldmarker";
+    const index = createSkillQmdIndex({
+      dataRoot,
+      config: () => configFor(fixture.baseUrl),
+      createStore: async (options) => {
+        const store = await createStore(options);
+        store.search = async (input) =>
+          (
+            await store.searchLex(input.query ?? "", {
+              collection: input.collection,
+              limit: input.limit,
+            })
+          ).map((hit) => ({ ...hit, explain: { ftsScores: [0.9] } }));
+        return store;
+      },
+    });
+    const routing = promptFixture(dataRoot);
+    const skillRoot = path.join(dataRoot, "workspace", "skills");
+    const location = path.join(skillRoot, "fixture", "SKILL.md");
+    const skill = { name: "fixture", description: "Fixture skill.", location };
+    await writeFile(
+      location,
+      `---
+name: fixture
+description: Fixture skill.
+---
+
+${query}
+`,
+    );
+    vi.spyOn(os, "homedir").mockReturnValue(path.join(dataRoot, "home"));
+    clearSkillIndexCache();
+    routing.getWorkingSetSkills.mockResolvedValue([]);
+    routing.setConfig(
+      resolveConfig({
+        skills: { includeWorkspaceSkills: false, includeWorkshopSkills: false },
+      }),
+    );
+    routing.search.mockImplementation(index.search);
+    try {
+      index.schedule("main", { skills: [skill] });
+      await waitUntil(
+        () => index.getStatus("main") === "ready",
+        "initial routing catalog publication",
+      );
+      const mappingPath = path.join(
+        dataRoot,
+        "qmd",
+        "skills",
+        "agents",
+        "main.json",
+      );
+      const mapping = await readFile(mappingPath, "utf8");
+      expect(JSON.parse(mapping).allowedSkillNames).toEqual(["fixture"]);
+      const readDirectory = fs.readdir;
+      let scanAttempts = 0;
+      const scan = vi.spyOn(fs, "readdir").mockImplementation((...args) => {
+        if (args[0] === skillRoot && ++scanAttempts === 1) {
+          return Promise.reject(
+            Object.assign(new Error("temporary I/O failure"), { code: "EIO" }),
+          );
+        }
+        return Reflect.apply(readDirectory, fs, args);
+      });
+      const event = {
+        prompt: query,
+        messages: [{ role: "user", content: query }],
+      };
+
+      await routing.handlers.onBeforePromptBuild(
+        { ...event, currentUserMessageId: "catalog-failure" },
+        ctx,
+      );
+      expect(scanAttempts).toBe(1);
+      expect(routing.search).not.toHaveBeenCalled();
+      expect(routing.selector).not.toHaveBeenCalled();
+      expect(await readFile(mappingPath, "utf8")).toBe(mapping);
+
+      await routing.handlers.onBeforePromptBuild(
+        { ...event, currentUserMessageId: "catalog-recovery" },
+        { ...ctx, runId: "catalog-recovery" },
+      );
+      expect(scan).toHaveBeenCalled();
+      expect(scanAttempts).toBe(2);
+      expect(routing.search).toHaveBeenCalledTimes(1);
+      expect(await routing.search.mock.results[0].value).toMatchObject([
+        { name: "fixture", evidence: [{ collection: "skill-body" }] },
+      ]);
+      expect(routing.selector).toHaveBeenCalledWith(
+        expect.objectContaining({
+          candidateSkills: [expect.objectContaining({ name: "fixture" })],
+        }),
+      );
+      expect(await readFile(mappingPath, "utf8")).toBe(mapping);
+    } finally {
+      await routing.handlers.disposePromptWork();
+      await routing.handlers.reviewScheduler.dispose();
+      await index.close();
+    }
+  });
+
+  it("rebuilds stale catalogs and retires idle stores with periodic refresh disabled", async () => {
+    const fixture = await createEmbeddingFixture();
+    const dataRoot = await mkdtemp(
+      path.join(tmpdir(), "qmd-catalog-recovery-"),
+    );
+    roots.push(dataRoot);
+    const previous = await createSkill({
+      name: "alpha",
+      description: "Original skill",
+      body: "copperfieldmarker",
+    });
+    const replacement = await createSkill({
+      name: "beta",
+      description: "Replacement skill",
+      body: "silverlinemarker",
+    });
+    const third = await createSkill({
+      name: "gamma",
+      description: "Third skill",
+      body: "goldenfieldmarker",
+    });
+    let completedEmbeds = 0;
+    let originalFingerprint: string | undefined;
+    let searching = false;
+    const releaseSearch = Promise.withResolvers<void>();
+    const releaseClose = Promise.withResolvers<void>();
+    const closing = new Set<string>();
+    const stores = new Map<string, QMDStore>();
+    const config = () => ({
+      ...configFor(fixture.baseUrl),
+      indexRefreshIntervalSeconds: 0,
+    });
+    const index = createSkillQmdIndex({
+      dataRoot,
+      config,
+      createStore: async (options) => {
+        const store = await createStore(options);
+        const fingerprint = path.basename(path.dirname(options.dbPath!));
+        stores.set(fingerprint, store);
+        store.search = async (input) => {
+          if (
+            input.expansionContext === "hold" &&
+            input.collection === "skill-body"
+          ) {
+            searching = true;
+            await releaseSearch.promise;
+          }
+          return store.searchLex(input.query ?? "", {
+            collection: input.collection,
+            limit: input.limit,
+          });
+        };
+        const close = store.close.bind(store);
+        store.close = vi.fn(async () => {
+          closing.add(fingerprint);
+          if (fingerprint === originalFingerprint) await releaseClose.promise;
+          await close();
+        });
+        const embed = store.embed.bind(store);
+        store.embed = async (input) => {
+          const result = await embed(input);
+          completedEmbeds++;
+          return result;
+        };
+        return store;
+      },
+    });
+    const search = (query: string, visibleSkills: readonly AvailableSkill[]) =>
+      index.search({ agentId: "main", query, limit: 5, visibleSkills });
+    const catalogRoot = path.join(dataRoot, "qmd", "skills");
+    const fingerprintFor = async (agent: string) => {
+      const raw = await readFile(
+        path.join(catalogRoot, "agents", agent + ".json"),
+        "utf8",
+      );
+      return (JSON.parse(raw) as { fingerprint: string }).fingerprint;
+    };
+    const leasesFor = (fingerprint: string) =>
+      readdir(path.join(catalogRoot, "leases", fingerprint));
+    let activeSearch: ReturnType<typeof index.search> | undefined;
+
+    try {
+      index.schedule("main", { skills: [previous] });
+      await waitUntil(
+        () => completedEmbeds === 1 && index.getStatus("main") === "ready",
+        "initial catalog publication",
+      );
+      expect(await search("copperfieldmarker", [previous])).toMatchObject([
+        { name: "alpha" },
+      ]);
+      const original = await fingerprintFor("main");
+      originalFingerprint = original;
+      index.schedule("peer", { skills: [previous] });
+      await waitUntil(
+        () => index.getStatus("peer") === "ready",
+        "shared catalog publication",
+      );
+      expect(await fingerprintFor("peer")).toBe(original);
+
+      const visibleSkills = [replacement];
+      expect(
+        await Promise.all([
+          search("copperfieldmarker", visibleSkills),
+          search("silverlinemarker", visibleSkills),
+        ]),
+      ).toEqual([undefined, undefined]);
+
+      await waitUntil(
+        () => completedEmbeds === 2 && index.getStatus("main") === "ready",
+        "automatic rebuild of the changed catalog",
+      );
+      expect(await search("silverlinemarker", visibleSkills)).toMatchObject([
+        { name: "beta" },
+      ]);
+      expect(await search("copperfieldmarker", visibleSkills)).toEqual([]);
+      const replaced = await fingerprintFor("main");
+      expect(stores.get(original)?.close).not.toHaveBeenCalled();
+      expect(await leasesFor(original)).toHaveLength(1);
+
+      activeSearch = index.search({
+        agentId: "peer",
+        query: "copperfieldmarker",
+        limit: 5,
+        visibleSkills: [previous],
+        expansionContext: "hold",
+      });
+      await waitUntil(() => searching, "old catalog search admission");
+      index.schedule("peer", { skills: [third] });
+      await waitUntil(
+        () => completedEmbeds === 3 && index.getStatus("peer") === "ready",
+        "third catalog publication",
+      );
+      const current = await fingerprintFor("peer");
+      expect(stores.get(original)?.close).not.toHaveBeenCalled();
+      expect(await leasesFor(original)).toHaveLength(1);
+
+      releaseSearch.resolve();
+      expect(await activeSearch).toMatchObject([{ name: "alpha" }]);
+      await waitUntil(
+        () => closing.has(original),
+        "drained original store close",
+      );
+      expect(await leasesFor(original)).toHaveLength(1);
+      releaseClose.resolve();
+      await waitUntil(
+        async () => (await leasesFor(original)).length === 0,
+        "original lease release",
+      );
+
+      expect(await search("goldenfieldmarker", [third])).toBeUndefined();
+      await waitUntil(
+        async () => (await fingerprintFor("main")) === current,
+        "reuse of the third catalog",
+      );
+      await waitUntil(
+        async () => (await leasesFor(replaced)).length === 0,
+        "second lease release",
+      );
+      expect(stores.get(original)?.close).toHaveBeenCalledTimes(1);
+      expect(stores.get(replaced)?.close).toHaveBeenCalledTimes(1);
+      expect(stores.get(current)?.close).not.toHaveBeenCalled();
+      expect(await leasesFor(current)).toHaveLength(1);
+    } finally {
+      releaseSearch.resolve();
+      releaseClose.resolve();
+      await activeSearch;
+      await index.close();
+    }
+    expect(completedEmbeds).toBe(3);
+  });
+
+  it("incrementally embeds changes within a catalog and reuses published partitions", async () => {
     const fixture = await createEmbeddingFixture();
     const dataRoot = await mkdtemp(
       path.join(tmpdir(), "skill-harness-real-qmd-index-"),
@@ -603,19 +889,42 @@ describe("createSkillQmdIndex real QMD integration", () => {
     );
 
     await scheduler.yield();
+    const readMapping = async (agentId: string) =>
+      JSON.parse(
+        await readFile(
+          path.join(dataRoot, "qmd/skills/agents", agentId + ".json"),
+          "utf8",
+        ),
+      );
+    const expandedCatalog = await readMapping("main");
     const beforeRemovalRequests = fixture.inputs.length;
     index.schedule("main", { skills: [alpha, beta], sourceRoots });
     await waitUntil(
-      () => completedEmbeds === 4,
-      "removed-document refresh did not finish",
+      async () =>
+        (await readMapping("main")).fingerprint !== expandedCatalog.fingerprint,
+      "original catalog mapping was not restored",
     );
+    expect(completedEmbeds).toBe(3);
     expect(fixture.inputs).toHaveLength(beforeRemovalRequests);
 
     await scheduler.yield();
     index.schedule("lite", { skills: [beta], sourceRoots });
     await waitUntil(
-      () => completedEmbeds === 5,
-      "shared-agent refresh did not finish",
+      async () =>
+        Boolean(
+          await readFile(
+            path.join(dataRoot, "qmd/skills/agents/lite.json"),
+            "utf8",
+          ).catch(() => undefined),
+        ),
+      "shared-agent mapping did not publish",
+    );
+    await waitUntil(
+      () => completedEmbeds === 4,
+      "subset catalog embed did not finish",
+    );
+    expect((await readMapping("lite")).fingerprint).not.toBe(
+      (await readMapping("main")).fingerprint,
     );
     const mainResults = await index.search({
       agentId: "main",
@@ -629,7 +938,7 @@ describe("createSkillQmdIndex real QMD integration", () => {
     });
     expect(mainResults?.map((result) => result.name)).toContain("alpha");
     expect(liteResults ?? []).toEqual([]);
-    expect(new Set(databasePaths).size).toBe(1);
+    expect(new Set(databasePaths).size).toBe(3);
 
     const documentInputsBeforeRestart = flattenedInputs(fixture).filter(
       (input) =>
@@ -675,12 +984,9 @@ describe("createSkillQmdIndex real QMD integration", () => {
     ).toHaveLength(documentInputsBeforeRestart);
     const requestsBeforeRefresh = fixture.inputs.length;
     restarted.schedule("main", { skills: [alpha, beta], sourceRoots });
-    await waitUntil(
-      () => restartEmbeds === 1,
-      "restart refresh did not finish",
-    );
-    expect(fixture.inputs).toHaveLength(requestsBeforeRefresh);
     await restarted.close();
+    expect(restartEmbeds).toBe(0);
+    expect(fixture.inputs).toHaveLength(requestsBeforeRefresh);
   }, 30_000);
 
   it("keeps lexical search available while real QMD retries pending embeddings", async () => {
@@ -930,6 +1236,8 @@ describe("Voyage SDK upgrade", () => {
     } finally {
       await skillIndex.close();
     }
+    // The old plugin did not persist a published content signature.
+    await rm(path.join(path.dirname(opened!.dbPath), "snapshot.json"));
     expect(fixture.requests.length).toBeGreaterThan(0);
     expect(
       fixture.requests.every(

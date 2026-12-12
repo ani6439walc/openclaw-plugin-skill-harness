@@ -3,10 +3,9 @@ import {
   getReviewToolBinding,
   type ReviewToolRegistry,
 } from "../review/tool-bindings.js";
-import type { OpenClawPluginApi } from "../../api.js";
-import { listAvailableSkills } from "./indexer.js";
+import type { OpenClawPluginApi } from "../api.js";
+import { listAvailableSkills, scanAvailableSkills } from "./indexer.js";
 import { readAvailableSkill } from "./files.js";
-import { recordSkillUsageToStateDb } from "./state-usage.js";
 import { relatedSkillsBySkillName } from "./related.js";
 import { skillSourcePriority } from "./types.js";
 import type { SkillQmdIndex } from "../qmd/skill-index.js";
@@ -28,7 +27,7 @@ export interface RegisterSkillToolsOptions {
   qmdSkillIndex?: SkillQmdIndex;
   scheduleSkillSearchIndex?: (agentId: string) => void;
   bundledSkillsDir?: string;
-  nativeBundledSkillsDir?: Promise<string | undefined>;
+  getNativeBundledSkillsDir?: () => Promise<string | undefined | null>;
   getSharedRoots?: () => readonly string[];
   getSearchConfig?: () => ResolvedSkillSearchConfig;
   homeDir?: string;
@@ -39,7 +38,7 @@ function jsonToolResult(data: unknown) {
   return {
     content: [{ type: "text" as const, text }],
     // Code Mode projects details instead of the rendered text.
-    details: JSON.parse(text) as unknown,
+    details: data,
   };
 }
 
@@ -139,7 +138,8 @@ export function registerSkillTools(
               api,
               agentId,
               bundledSkillsDir: options.bundledSkillsDir,
-              nativeBundledSkillsDir: await options.nativeBundledSkillsDir,
+              nativeBundledSkillsDir:
+                await options.getNativeBundledSkillsDir?.(),
               sharedRoots: options.getSharedRoots?.(),
               homeDir: options.homeDir,
             });
@@ -263,15 +263,18 @@ export function registerSkillTools(
 
               const config =
                 options.getSearchConfig?.() ?? DEFAULT_SKILL_SEARCH;
-              const inventory = await listAvailableSkills({
-                api,
-                agentId,
-                bundledSkillsDir: options.bundledSkillsDir,
-                nativeBundledSkillsDir: await options.nativeBundledSkillsDir,
-                sharedRoots: options.getSharedRoots?.(),
-                homeDir: options.homeDir,
-                usageStats: {},
-              });
+              const { skills: inventory, complete } = await scanAvailableSkills(
+                {
+                  api,
+                  agentId,
+                  bundledSkillsDir: options.bundledSkillsDir,
+                  nativeBundledSkillsDir:
+                    await options.getNativeBundledSkillsDir?.(),
+                  sharedRoots: options.getSharedRoots?.(),
+                  homeDir: options.homeDir,
+                  usageStats: {},
+                },
+              );
               const { candidates: nameCandidates, matchedTokens } =
                 matchAvailableSkillNamesWithTokens({
                   skills: inventory,
@@ -280,21 +283,23 @@ export function registerSkillTools(
                 });
 
               const index = options.qmdSkillIndex;
-              if (index?.getStatus(agentId) === "idle") {
+              if (complete && index?.getStatus(agentId) === "idle") {
                 options.scheduleSkillSearchIndex?.(agentId);
               }
               const hits =
-                index &&
-                (await searchSkillIndex(
-                  index,
-                  {
-                    agentId,
-                    query,
-                    limit,
-                    includeEvidence: showEvidence,
-                  },
-                  { candidateTokens: matchedTokens },
-                ));
+                complete && index
+                  ? await searchSkillIndex(
+                      index,
+                      {
+                        agentId,
+                        query,
+                        limit,
+                        includeEvidence: showEvidence,
+                        visibleSkills: inventory,
+                      },
+                      { candidateTokens: matchedTokens },
+                    )
+                  : undefined;
               if (hits === undefined && nameCandidates.length === 0) {
                 return jsonToolResult({
                   success: false,
@@ -423,8 +428,10 @@ export function registerSkillTools(
                 agentId,
                 name: requiredStringParam(params, "name"),
                 filePath: optionalStringParam(params, "file_path"),
+                nameMatch: options.getSearchConfig?.().nameMatch,
                 bundledSkillsDir: options.bundledSkillsDir,
-                nativeBundledSkillsDir: await options.nativeBundledSkillsDir,
+                nativeBundledSkillsDir:
+                  await options.getNativeBundledSkillsDir?.(),
                 sharedRoots: options.getSharedRoots?.(),
                 homeDir: options.homeDir,
               });
@@ -441,14 +448,17 @@ export function registerSkillTools(
             }
             const result = await read();
 
-            if (result.success && result.path) {
-              recordSkillUsageToStateDb({
-                api,
-                agentId,
-                skillFile: result.path,
-                skillName: result.name,
-                skillSource: result.source,
-              });
+            if (result.success && result.file === undefined) {
+              try {
+                api.runtime?.skills?.recordUsed?.({
+                  skillFile: result.path,
+                  skillName: result.name,
+                  skillSource:
+                    result.source === "bundled" ? "bundled" : "workspace",
+                });
+              } catch {
+                // Attribution must not prevent returning the requested skill.
+              }
             }
 
             return jsonToolResult(result);

@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { describe, it, expect } from "vitest";
 import { resolveConfig, clampInt } from "./config.js";
-import type { OpenClawConfig } from "../api.js";
+import type { OpenClawConfig } from "./api.js";
 import {
   DEFAULT_QUERY_MODE,
   DEFAULT_RELATION_RELEVANCE_THRESHOLD,
@@ -237,8 +237,6 @@ describe("resolveConfig", () => {
       const result = resolveConfig({});
       expect(result.routing.scope.agents).toEqual(["main"]);
       expect(result.routing.scope.chatTypes).toEqual(["direct"]);
-      expect(result.routing.scope.allowedChatIds).toEqual([]);
-      expect(result.routing.scope.deniedChatIds).toEqual([]);
 
       expect(result.routing).not.toHaveProperty("experiences");
 
@@ -298,11 +296,8 @@ describe("resolveConfig", () => {
 
     it("should handle empty object loading", () => {
       const result = resolveConfig({});
-      expect(result.routing.scope.allowedChatIds).toEqual([]);
-      expect(result.routing.scope.deniedChatIds).toEqual([]);
       expect(result.routing).not.toHaveProperty("model");
       expect(result.routing).not.toHaveProperty("modelFallback");
-      expect(result.decisionModel).toBeUndefined();
       expect(result).not.toHaveProperty("jev");
     });
 
@@ -431,23 +426,16 @@ describe("resolveConfig", () => {
       expect(() => resolveConfig({ routing: { experiences: {} } })).toThrow();
     });
 
-    it("ignores legacy intents and thresholds gracefully", () => {
-      const resolved = resolveConfig({
-        routing: {
-          intents: {
-            keyword: { directRouteMinScore: 0.8 },
-          },
-          thresholds: {
-            directRouteMinScore: 0.9,
-          },
-        } as never,
-      });
-      expect(
-        (resolved.routing as Record<string, unknown>).intents,
-      ).toBeUndefined();
-      expect(
-        (resolved.routing as Record<string, unknown>).thresholds,
-      ).toBeUndefined();
+    it.each([
+      "intents",
+      "thresholds",
+      "classifier",
+      "skillCandidates",
+      "model",
+      "modelFallback",
+      "thinking",
+    ])("rejects retired routing key %s", (key) => {
+      expect(() => resolveConfig({ routing: { [key]: {} } })).toThrow();
     });
 
     it("rejects null routing settings", () => {
@@ -500,9 +488,7 @@ describe("resolveConfig", () => {
     it("uses the QMD timeout by default and accepts inline remote credentials", () => {
       const result = resolveConfig({
         routing: {
-          classifier: {
-            timeoutMs: 8_000,
-          },
+          timeoutMs: 8_000,
         },
         qmd: {
           embedding: {
@@ -638,79 +624,18 @@ describe("resolveConfig", () => {
       });
     });
 
-    it.each(["decisionModel", "qmd.jev"])(
-      "requires a nonempty model for present %s endpoints",
-      (field) => {
-        for (const endpoint of [
-          {},
-          { apiKey: "key" },
-          { model: "   " },
-          { model: 42 },
-          { model: "jev", baseUrl: 4 },
-          null,
-        ]) {
-          const raw =
-            field === "decisionModel"
-              ? { decisionModel: endpoint }
-              : { qmd: { jev: endpoint } };
-          expect(() => resolveConfig(raw)).toThrow();
-        }
-      },
-    );
-
-    it("resolves the plugin decision endpoint without configuring QMD Jev", () => {
-      const result = resolveConfig(
-        { decisionModel: { model: "openrouter/typesafe/jev-latest" } },
-        {
-          openClawConfig: {
-            models: {
-              providers: {
-                openrouter: {
-                  baseUrl: "https://openrouter.ai/api/v1",
-                  apiKey: "or-key",
-                },
-              },
-            },
-          } as unknown as OpenClawConfig,
-        },
-      );
-      expect(result.decisionModel).toEqual({
-        baseUrl: "https://openrouter.ai/api",
-        model: "typesafe/jev-latest",
-        apiKey: "or-key",
-      });
-      expect(result.qmd.jev).toBeUndefined();
-      expect(result).not.toHaveProperty("jev");
-    });
-
-    it("resolves independent QMD and plugin endpoints without cross-fallback", () => {
-      const result = resolveConfig({
-        qmd: {
-          jev: {
-            model: "qmd-provider/jev",
-            apiKey: "qmd-key",
-            baseUrl: "https://qmd.test/v1",
-          },
-        },
-        decisionModel: {
-          model: "decision-provider/jev",
-          apiKey: "decision-key",
-          baseUrl: "https://decision.test/v1",
-        },
-      });
-      expect(result.qmd.jev).toEqual({
-        model: "jev",
-        apiKey: "qmd-key",
-        baseUrl: "https://qmd.test",
-      });
-      expect(result.decisionModel).toEqual({
-        model: "jev",
-        apiKey: "decision-key",
-        baseUrl: "https://decision.test",
-      });
-      expect(
-        resolveConfig({ qmd: { jev: { model: "jev" } } }).decisionModel,
-      ).toBeUndefined();
+    it("requires a nonempty model for a present qmd.jev endpoint", () => {
+      for (const endpoint of [
+        {},
+        { apiKey: "key" },
+        { model: "   " },
+        { model: 42 },
+        { model: "jev", baseUrl: 4 },
+        null,
+      ]) {
+        const raw = { qmd: { jev: endpoint } };
+        expect(() => resolveConfig(raw)).toThrow();
+      }
     });
 
     it("ignores retired root jev without consuming or forwarding it", () => {
@@ -718,7 +643,6 @@ describe("resolveConfig", () => {
         jev: { model: "retired/jev", apiKey: "retired-key" },
       });
       expect(result).not.toHaveProperty("jev");
-      expect(result.decisionModel).toBeUndefined();
       expect(result.qmd.jev).toBeUndefined();
     });
 
@@ -739,28 +663,16 @@ describe("resolveConfig", () => {
               apiKey: { source: "env", id: "QMD_SECRET" },
             },
           },
-          decisionModel: {
-            model: "typesafe/jev",
-            apiKey: { source: "env", id: "DECISION_SECRET" },
-          },
         },
         {
           env: {
             EMBED_SECRET: "embed-val",
             QMD_SECRET: "qmd-val",
-            DECISION_SECRET: "decision-val",
           },
         },
       );
       expect(result.qmd.embedding.apiKey).toBe("embed-val");
       expect(result.qmd.jev?.apiKey).toBe("qmd-val");
-      expect(result.decisionModel?.apiKey).toBe("decision-val");
-      expect(
-        resolveConfig(
-          { decisionModel: { model: "typesafe/jev" } },
-          { env: { TYPESAFE_API_KEY: "env-key" } },
-        ).decisionModel?.apiKey,
-      ).toBe("env-key");
     });
 
     it("resolves default skills.search weights and index refresh interval", () => {
@@ -1234,20 +1146,6 @@ describe("resolveConfig", () => {
       expect(result.routing.scope.agents).toEqual(["main"]);
     });
 
-    it("should parse allowedChatIds as string array", () => {
-      const result = resolveConfig({
-        routing: { scope: { allowedChatIds: ["id1", "id2"] } },
-      });
-      expect(result.routing.scope.allowedChatIds).toEqual(["id1", "id2"]);
-    });
-
-    it("should parse deniedChatIds as string array", () => {
-      const result = resolveConfig({
-        routing: { scope: { deniedChatIds: ["id1", "id2"] } },
-      });
-      expect(result.routing.scope.deniedChatIds).toEqual(["id1", "id2"]);
-    });
-
     it("should parse chatTypes as string array", () => {
       const result = resolveConfig({
         routing: { scope: { chatTypes: ["direct", "group"] } },
@@ -1261,15 +1159,11 @@ describe("resolveConfig", () => {
           scope: {
             agents: 123,
             chatTypes: false,
-            allowedChatIds: {},
-            deniedChatIds: 0,
           },
         } as never,
       });
       expect(result.routing.scope.agents).toEqual(["main"]);
       expect(result.routing.scope.chatTypes).toEqual(["direct"]);
-      expect(result.routing.scope.allowedChatIds).toEqual([]);
-      expect(result.routing.scope.deniedChatIds).toEqual([]);
       expect(result.routing).not.toHaveProperty("model");
       expect(result.routing).not.toHaveProperty("modelFallback");
     });
@@ -1426,20 +1320,6 @@ describe("resolveConfig", () => {
       expect(partial.routing.contextWindow.assistant.turns).toBe(
         DEFAULT_RECENT_ASSISTANT_TURNS,
       );
-    });
-  });
-
-  describe("removed routing model fields", () => {
-    it("does not expose removed model or modelFallback on routing config", () => {
-      const withModel = resolveConfig({
-        routing: { model: "gpt-4", modelFallback: "gpt-3.5" },
-      });
-      expect(withModel.routing).not.toHaveProperty("model");
-      expect(withModel.routing).not.toHaveProperty("modelFallback");
-
-      const withoutModel = resolveConfig({});
-      expect(withoutModel.routing).not.toHaveProperty("model");
-      expect(withoutModel.routing).not.toHaveProperty("modelFallback");
     });
   });
 });

@@ -9,7 +9,6 @@ import {
   readRelationSources,
   resolveRelationSource,
   stableSkillId,
-  relationSourcesPath,
 } from "./relation-sources.js";
 import type { RelationSourceRegistry } from "./relation-sources.js";
 
@@ -555,8 +554,7 @@ ${relationTypes
   )
   .join("")}`;
 
-export const relationDigest = hash;
-export function registryDigest(registry: RelationSourceRegistry): string {
+function registryDigest(registry: RelationSourceRegistry): string {
   return hash(stable(registry));
 }
 
@@ -582,153 +580,6 @@ async function managedGraphText(dataRoot: string): Promise<string | undefined> {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
     throw error;
   }
-}
-
-export async function destinationGraphDigest(
-  dataRoot: string,
-): Promise<string | null> {
-  const raw = await managedGraphText(dataRoot);
-  return raw === undefined ? null : hash(raw);
-}
-
-export interface RelationSnapshotOptions {
-  expectedGraphDigest: string | null;
-  expectedSourcesDigest: string;
-  assertSourceCurrent: () => Promise<void>;
-}
-
-/** Explicit full replacement: compare and revalidate under the publication lock. */
-export async function publishRelationSnapshot(
-  dataRoot: string,
-  identities: readonly SkillIdentity[],
-  relations: readonly ImportedRelation[],
-  options: RelationSnapshotOptions,
-): Promise<{
-  nodes: number;
-  relations: number;
-  graphDigest: string;
-  backupPath?: string;
-}> {
-  const file = relationGraphPath(dataRoot);
-  const directory = path.dirname(file);
-  await assertGraphDirectory(dataRoot);
-  const result = await withFileLock(file, async () => {
-    const previous = await managedGraphText(dataRoot);
-    await fs.chmod(directory, 0o700);
-    if (
-      (previous === undefined ? null : hash(previous)) !==
-      options.expectedGraphDigest
-    )
-      throw new Error("stale-destination");
-    const registry = readRelationSources(dataRoot);
-    if (!registry || registryDigest(registry) !== options.expectedSourcesDigest)
-      throw new Error("stale-registry");
-    await options.assertSourceCurrent();
-    await assertCurrentIdentities(identities, registry);
-    const nodes = new Map<string, SkillIdentity>();
-    const names = new Set<string>();
-    for (const identity of identities) {
-      const key = stable([
-        identity.source_id,
-        canonicalIdentity(identity.name),
-      ]);
-      if (nodes.has(identity.id) || names.has(key))
-        throw new Error("duplicate-graph-node");
-      nodes.set(identity.id, identity);
-      names.add(key);
-    }
-    const pairs = new Set<string>();
-    const timestamp = new Date().toISOString();
-    const operations: Record<string, unknown>[] = identities.map(
-      (identity) => ({
-        op: "create",
-        entity: {
-          id: identity.id,
-          type: "Skill",
-          properties: identityProperties(identity),
-          created: timestamp,
-          updated: timestamp,
-        },
-        timestamp,
-      }),
-    );
-    for (const relation of relations) {
-      const from = nodes.get(relation.from.id),
-        to = nodes.get(relation.to.id);
-      const pair = stable([relation.from.id, relation.to.id]);
-      const properties = importedProperties(relation);
-      if (
-        !from ||
-        !to ||
-        from.id === to.id ||
-        pairs.has(pair) ||
-        stable(from) !== stable(relation.from) ||
-        stable(to) !== stable(relation.to) ||
-        !relationTypes.includes(relation.type) ||
-        !validProperties(properties) ||
-        !relation.reason.trim()
-      )
-        throw new Error("Invalid snapshot relation");
-      pairs.add(pair);
-      operations.push({
-        op: "relate",
-        from: from.id,
-        rel: relation.type,
-        to: to.id,
-        properties,
-        timestamp,
-      });
-    }
-    const raw =
-      operations.map((operation) => JSON.stringify(operation)).join("\n") +
-      "\n";
-    const schemaFile = path.join(directory, "schema.yaml");
-    let oldSchema: string | undefined;
-    try {
-      if (!(await fs.lstat(schemaFile)).isFile())
-        throw new Error("invalid-graph-schema");
-      oldSchema = await fs.readFile(schemaFile, "utf8");
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-    }
-    let backupPath: string | undefined;
-    if (previous !== undefined) {
-      backupPath = path.join(directory, `backup-${randomUUID()}`);
-      await fs.mkdir(backupPath, { mode: 0o700 });
-      const backups: [string, string | undefined][] = [
-        ["graph.jsonl", previous],
-        ["schema.yaml", oldSchema],
-        [
-          "sources.json",
-          await fs.readFile(relationSourcesPath(dataRoot), "utf8"),
-        ],
-      ];
-      for (const [name, content] of backups) {
-        if (content !== undefined)
-          await fs.writeFile(path.join(backupPath, name), content, {
-            mode: 0o600,
-            flag: "wx",
-          });
-      }
-    }
-    try {
-      await writeTextAtomic(schemaFile, stableRelationSchema);
-      await writeTextAtomic(file, raw);
-    } catch (error) {
-      if (oldSchema === undefined) await fs.rm(schemaFile, { force: true });
-      else await writeTextAtomic(schemaFile, oldSchema);
-      throw error;
-    }
-    graphCache.delete(file);
-    return {
-      nodes: nodes.size,
-      relations: pairs.size,
-      graphDigest: hash(raw),
-      ...(backupPath ? { backupPath } : {}),
-    };
-  });
-  if (!result) throw new Error("Skill relation graph is busy");
-  return result;
 }
 
 function identityProperties(identity: SkillIdentity): Record<string, unknown> {

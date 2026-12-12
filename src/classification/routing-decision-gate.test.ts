@@ -1,11 +1,8 @@
-import { TypeSafeClient } from "@typesafe-ai/sdk";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { OpenClawPluginApi } from "../../api.js";
+import type { OpenClawPluginApi } from "../api.js";
 import { resolveConfig } from "../config.js";
 import type { RecentTurn } from "../types.js";
 import { evaluateRoutingDecisionGate } from "./routing-decision-gate.js";
-
-vi.mock("@typesafe-ai/sdk", () => ({ TypeSafeClient: vi.fn() }));
 
 const question = {
   type: "boolean",
@@ -103,7 +100,6 @@ describe("routing Decision gate", () => {
       role: "user",
       text: "繼續",
     });
-    expect(TypeSafeClient).not.toHaveBeenCalled();
   });
 
   it("bounds evidence in UTF-16 units, keeping a distinct preceding user message", async () => {
@@ -169,67 +165,27 @@ describe("routing Decision gate", () => {
     expect(f.evaluate.mock.calls[0][0].state.recent_turns).toEqual(newest);
   });
 
-  it("uses the plugin TypeSafe transport with noul and zero retries on the legacy route", async () => {
-    const f = fixture(" ");
-    const systemOne = vi.fn().mockResolvedValue({
-      answers: { needs_skill_routing: { type: "noul", noul: 0 } },
-    });
-    vi.mocked(TypeSafeClient).mockImplementation(function () {
-      return { systemOne } as unknown as TypeSafeClient;
-    });
-    expect(await evaluateRoutingDecisionGate(f.params)).toEqual({
-      status: "ok",
-      probability: 0,
-    });
-    expect(f.evaluate).not.toHaveBeenCalled();
-    expect(TypeSafeClient).toHaveBeenCalledExactlyOnceWith(
-      expect.objectContaining({
-        defaultModel: "legacy-model",
-        timeout: 100,
-        retry: { maxRetries: 0 },
-      }),
-    );
-    expect(systemOne).toHaveBeenCalledExactlyOnceWith(
-      {
-        model: "legacy-model",
-        state: expect.objectContaining({ latest_message: "繼續" }),
-        questions: { needs_skill_routing: { ...question, type: "noul" } },
-      },
-      {
-        signal: expect.any(AbortSignal),
-        timeout: 100,
-        retry: { maxRetries: 0 },
-      },
-    );
-  });
-
   it.each([
     ["transport", "unavailable"],
     ["invalid-response", "unavailable"],
     ["deadline", "timeout"],
-  ])(
-    "maps host unavailability %s to %s without calling TypeSafe",
-    async (reason, fallback) => {
-      const f = fixture();
-      f.evaluate.mockResolvedValue({ status: "unavailable", reason });
-      expect(await evaluateRoutingDecisionGate(f.params)).toEqual({
-        status: "fallback",
-        reason: fallback,
-      });
-      expect(f.evaluate).toHaveBeenCalledOnce();
-      expect(TypeSafeClient).not.toHaveBeenCalled();
-    },
-  );
+  ])("maps host unavailability %s to %s", async (reason, fallback) => {
+    const f = fixture();
+    f.evaluate.mockResolvedValue({ status: "unavailable", reason });
+    expect(await evaluateRoutingDecisionGate(f.params)).toEqual({
+      status: "fallback",
+      reason: fallback,
+    });
+    expect(f.evaluate).toHaveBeenCalledOnce();
+  });
 
-  it("reports unavailable on the legacy route without a model", async () => {
+  it("reports unavailable when the agent explicitly suppresses the default", async () => {
     const f = fixture(" ");
-    delete f.params.config.decisionModel;
     expect(await evaluateRoutingDecisionGate(f.params)).toEqual({
       status: "fallback",
       reason: "unavailable",
     });
     expect(f.evaluate).not.toHaveBeenCalled();
-    expect(TypeSafeClient).not.toHaveBeenCalled();
   });
 
   it.each([
@@ -248,21 +204,6 @@ describe("routing Decision gate", () => {
       status: "fallback",
       reason: "invalid",
     });
-    expect(TypeSafeClient).not.toHaveBeenCalled();
-  });
-
-  it("reports invalid for a malformed legacy response", async () => {
-    const f = fixture(" ");
-    const systemOne = vi.fn().mockResolvedValue({});
-    vi.mocked(TypeSafeClient).mockImplementation(function () {
-      return { systemOne } as unknown as TypeSafeClient;
-    });
-    expect(await evaluateRoutingDecisionGate(f.params)).toEqual({
-      status: "fallback",
-      reason: "invalid",
-    });
-    expect(systemOne).toHaveBeenCalledOnce();
-    expect(f.evaluate).not.toHaveBeenCalled();
   });
 
   it("falls open at its own deadline, even if the host never settles", async () => {
@@ -275,7 +216,6 @@ describe("routing Decision gate", () => {
     expect(await pending).toEqual({ status: "fallback", reason: "timeout" });
     expect(signal.aborted).toBe(true);
     expect(assertCurrent).toThrow();
-    expect(TypeSafeClient).not.toHaveBeenCalled();
   });
 
   it.each(["controller", "lifecycle"] as const)(
@@ -305,7 +245,6 @@ describe("routing Decision gate", () => {
       status: "fallback",
       reason: "error",
     });
-    expect(TypeSafeClient).not.toHaveBeenCalled();
   });
 
   it("revokes host authority if the owning hook becomes inactive", async () => {

@@ -1,5 +1,5 @@
 import { formatErrorDiagnostic } from "../error-diagnostics.js";
-import { logger } from "../../api.js";
+import { logger } from "../api.js";
 
 export function extractToolText(raw: unknown): string {
   const text = typeof raw === "string" ? raw : JSON.stringify(raw);

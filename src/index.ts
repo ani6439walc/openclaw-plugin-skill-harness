@@ -1,5 +1,5 @@
 import { definePluginEntry } from "./api.js";
-import { createPlugin } from "./src/plugin.js";
+import { createPlugin } from "./plugin.js";
 
 export default definePluginEntry({
   id: "skill-harness",

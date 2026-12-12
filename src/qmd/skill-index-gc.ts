@@ -2,7 +2,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { randomUUID } from "node:crypto";
 import { performance } from "node:perf_hooks";
-import { logger } from "../../api.js";
+import { logger } from "../api.js";
 import {
   FileLock,
   readJsonFile,
@@ -222,7 +222,7 @@ export function createSkillIndexGc(params: {
         allowedSkillNames?: unknown;
       }>(target);
       if (
-        data?.schemaVersion !== 1 ||
+        (data?.schemaVersion !== 1 && data?.schemaVersion !== 2) ||
         typeof data.fingerprint !== "string" ||
         !fingerprintPattern.test(data.fingerprint) ||
         !Array.isArray(data.allowedSkillNames) ||

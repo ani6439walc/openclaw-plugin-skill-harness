@@ -1,4 +1,3 @@
-import { StatsAggregator } from "../stats/aggregator.js";
 import { createHash } from "node:crypto";
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import {
@@ -181,7 +180,7 @@ describe("SessionTracker", () => {
     }
   });
 
-  it("preserves relation provenance from persisted sessions into statistics", async () => {
+  it("preserves relation provenance in persisted sessions", async () => {
     await persistSessionFixture(tracker, "related-session", {
       agentId: "agent-a",
       current: {
@@ -247,15 +246,225 @@ describe("SessionTracker", () => {
       verification_status: "unverified",
     });
     expect(fs.readFileSync(legacyFile, "utf8")).toBe(legacyRaw);
+  });
+
+  it("buffers sanitized tool calls until settlement and ignores an empty append", async () => {
+    const sessionId = "buffered";
+    const turnKey = await persistSessionFixture(tracker, sessionId, {
+      current: { input: "fixture" },
+    });
+    const file = sessionsPath(sessionId + ".json", tempDir);
+    const before = fs.readFileSync(file, "utf8");
+    await expect(
+      tracker.mergeTurnAndPersist({
+        sessionId,
+        expectedTurnKey: turnKey,
+        bufferToolCalls: true,
+        data: {
+          toolCalls: [
+            {
+              toolCallId: "call",
+              name: "read",
+              params: {
+                path: "x".repeat(700),
+                api_token: "synthetic-fixture",
+                arbitrary: "excluded",
+              },
+            },
+          ],
+        },
+      }),
+    ).resolves.toBe("applied");
+    expect(fs.readFileSync(file, "utf8")).toBe(before);
+    await tracker.mergeTurnAndPersist({
+      sessionId,
+      expectedTurnKey: turnKey,
+      bufferToolCalls: true,
+      data: { toolCalls: [] },
+    });
+    expect(tracker.getCurrentState(sessionId)?.toolCalls).toHaveLength(1);
+    await tracker.finalizeTurnFromAgentEnd({
+      sessionId,
+      expectedTurnKey: turnKey,
+      endedAt: new Date().toISOString(),
+    });
     expect(
-      StatsAggregator.create(tempDir).record("related-session", saved.current),
-    ).toBe(true);
-    const stats = JSON.parse(
-      fs.readFileSync(path.join(tempDir, "stats.json"), "utf8"),
+      JSON.parse(fs.readFileSync(file, "utf8")).current.toolCalls[0].params,
+    ).toEqual({ path: "x".repeat(500) });
+    expect(fs.statSync(file).mode & 0o777).toBe(0o600);
+  });
+
+  it("omits sensitive values from allowlisted fields before staging and before rewriting older evidence", async () => {
+    const sessionId = "credential-fixture";
+    const turnKey = await persistSessionFixture(tracker, sessionId, {
+      current: { input: "fixture" },
+    });
+    const file = sessionsPath(sessionId + ".json", tempDir);
+    const fixtures = [
+      {
+        command:
+          'curl -H "Authorization: Basic Zml4dHVyZTpkdW1teQ==" https://example.invalid',
+      },
+      { command: 'curl -H "Bearer fixture-bearer-value"' },
+      { url: "https://fixture-user:fixture-password@example.invalid/path" },
+      { url: "https://example.invalid/?%61pi_key=fixture-url-value" },
+      { query: "credentials password=fixture-password secret=fixture-secret" },
+      { command: "OPENAI_API_KEY=fixture-api-value exec echo ok" },
+      { command: "example --token fixture-option-value" },
+      {
+        command:
+          "echo -----BEGIN OPENSSH PRIVATE KEY-----\nfixture-private-key",
+      },
+      { query: "lookup sk-fixturevalue" },
+      { query: "lookup ghp_fixturevalue" },
+      { query: "lookup xoxb-fixturevalue" },
+      { command: "x".repeat(496) + " token=fixture-after-cutoff" },
+    ];
+    await tracker.mergeTurnAndPersist({
+      sessionId,
+      expectedTurnKey: turnKey,
+      bufferToolCalls: true,
+      data: {
+        toolCalls: [
+          ...fixtures.map((params, i) => ({
+            toolCallId: "fixture-" + i,
+            name: "exec",
+            params,
+          })),
+          {
+            toolCallId: "safe",
+            name: "search",
+            params: {
+              query: "road conditions",
+              keywords: ["road", "token=fixture-array-value"],
+              urls: [
+                "https://example.invalid",
+                "https://user:fixture-array-password@example.invalid",
+              ],
+            },
+          },
+        ],
+      },
+    });
+    const staged = () => {
+      const pending = Reflect.get(tracker, "stagedToolData") as Map<
+        string,
+        Map<string, Partial<SessionState>>
+      >;
+      return pending
+        .get(sessionId)
+        ?.get(turnKey)
+        ?.toolCalls?.map((call) => call.params);
+    };
+    const expected = [
+      ...fixtures.map(() => ({})),
+      {
+        query: "road conditions",
+        keywords: '["road"]',
+      },
+    ];
+    expect(staged()).toEqual(expected);
+    const legacy = JSON.parse(fs.readFileSync(file, "utf8"));
+    fs.writeFileSync(file, "{");
+    await expect(tracker.checkpointToolData(sessionId)).resolves.toBe("failed");
+    expect(staged()).toEqual(expected);
+    legacy.current.toolCalls = [
+      {
+        toolCallId: "old",
+        name: "exec",
+        params: { command: "curl --password=fixture-legacy-value" },
+      },
+    ];
+    fs.writeFileSync(file, JSON.stringify(legacy));
+
+    await expect(tracker.checkpointToolData(sessionId)).resolves.toBe(
+      "persisted",
     );
-    expect(stats.skillDiscovery.pool.injectedSkills).toBe(1);
-    expect(stats.skillDiscovery.qmdSearch.injectedSkills).toBe(0);
-    expect(stats.skillDiscovery.qmdSearch.semanticScore.count).toBe(0);
+    const raw = fs.readFileSync(file, "utf8");
+    expect(
+      JSON.parse(raw).current.toolCalls.map(
+        (call: { params: unknown }) => call.params,
+      ),
+    ).toEqual([{}, ...expected]);
+    expect(raw).not.toContain("fixture-legacy-value");
+    expect(fs.statSync(file).mode & 0o777).toBe(0o600);
+  });
+
+  it("omits URL fields from staged and persisted Review evidence", async () => {
+    const sessionId = "signed-url-evidence";
+    const turnKey = await persistSessionFixture(tracker, sessionId, {
+      current: { input: "fixture" },
+    });
+    const file = sessionsPath(sessionId + ".json", tempDir);
+    const params = {
+      query: "release artifacts",
+      url: "https://example.invalid/private-download?X-Amz-Signature=fixture-signature",
+      urls: [
+        "https://fixture-user:fixture-password@example.invalid/private-list",
+        "https://example.invalid/another-download?sig=fixture-array-signature",
+      ],
+    };
+    const evidence = { query: params.query };
+    const call = { name: "fetch", toolCallId: "fresh", params };
+
+    await expect(
+      tracker.mergeTurnAndPersist({
+        sessionId,
+        expectedTurnKey: turnKey,
+        bufferToolCalls: true,
+        data: { toolCalls: [call] },
+      }),
+    ).resolves.toBe("applied");
+
+    const pending = Reflect.get(tracker, "stagedToolData") as Map<
+      string,
+      Map<string, Partial<SessionState>>
+    >;
+    expect(
+      pending.get(sessionId)?.get(turnKey)?.toolCalls?.[0]?.params,
+    ).toEqual(evidence);
+
+    const legacy = JSON.parse(fs.readFileSync(file, "utf8"));
+    legacy.current.toolCalls = [
+      {
+        ...call,
+        toolCallId: "legacy",
+        params: { ...params, urls: params.urls.join(", ") },
+      },
+    ];
+    fs.writeFileSync(file, JSON.stringify(legacy));
+
+    await expect(tracker.checkpointToolData(sessionId)).resolves.toBe(
+      "persisted",
+    );
+    expect(
+      JSON.parse(fs.readFileSync(file, "utf8")).current.toolCalls.map(
+        (saved: { params: unknown }) => saved.params,
+      ),
+    ).toEqual([evidence, evidence]);
+  });
+
+  it("retains sixteen completed history turns without evicting an unsettled predecessor", async () => {
+    const sessionId = "bounded-history";
+    const pending = await persistSessionFixture(tracker, sessionId, {
+      current: { input: "pending" },
+    });
+    for (let index = 0; index < 19; index++) {
+      await persistSessionFixture(tracker, sessionId, {
+        current: {
+          input: String(index),
+          timestamps: { end: new Date().toISOString() },
+        },
+      });
+    }
+    const history = tracker.listRetainedSessions()[0].history!;
+    expect(
+      history.filter((turn) => turn.timestamps?.end).map((turn) => turn.input),
+    ).toEqual(Array.from({ length: 16 }, (_, i) => String(i + 2)));
+    expect(
+      tracker.getTurnState(sessionId, pending)?.timestamps?.end,
+    ).toBeUndefined();
+    expect(history[0].turnKey).toBe(pending);
   });
 
   describe("create", () => {
@@ -267,15 +476,6 @@ describe("SessionTracker", () => {
 
       expect(tracker.getAgentId("agent-session")).toBe("agent-a");
       expect(tracker.getAgentId("missing-session")).toBeUndefined();
-    });
-
-    it("should return a shared instance for the same plugin root", () => {
-      const tracker1 = SessionTracker.create(tempDir);
-      const tracker2 = SessionTracker.create(tempDir);
-
-      expect(tracker1).toBeInstanceOf(SessionTracker);
-      expect(tracker2).toBeInstanceOf(SessionTracker);
-      expect(tracker1).toBe(tracker2);
     });
 
     it("should return different instances for different plugin roots", () => {
@@ -292,32 +492,6 @@ describe("SessionTracker", () => {
       } finally {
         fs.rmSync(otherDir, { recursive: true, force: true });
       }
-    });
-
-    it("should share in-memory state across repeated creates for the same plugin root", async () => {
-      const tracker1 = SessionTracker.create(tempDir);
-      const tracker2 = SessionTracker.create(tempDir);
-
-      await persistSessionFixture(tracker1, "shared-session", {
-        sessionKey: "agent:main:direct:123",
-        current: {
-          input: "first turn",
-          intent: {
-            result: {
-              intent: "chat",
-              reason: "test",
-              confidence: 0.9,
-            },
-          },
-          timestamps: { start: "2026-07-07T11:00:00.000Z" },
-        },
-      });
-
-      expect(
-        tracker2.resolveCurrentSessionId({
-          sessionKey: "agent:main:direct:123",
-        }),
-      ).toBe("shared-session");
     });
 
     it("should create tracker with correct plugin root", () => {
@@ -831,7 +1005,7 @@ describe("SessionTracker", () => {
         current: {
           intent: {},
           toolCalls: [
-            { name: "tool1", params: { key: "value1" }, durationMs: 100 },
+            { name: "tool1", params: { name: "value1" }, durationMs: 100 },
           ],
         },
       });
@@ -842,7 +1016,7 @@ describe("SessionTracker", () => {
           data: {
             intent: {},
             toolCalls: [
-              { name: "tool2", params: { key: "value2" }, durationMs: 200 },
+              { name: "tool2", params: { name: "value2" }, durationMs: 200 },
             ],
           },
           maxWaitMs: 0,
@@ -1186,7 +1360,7 @@ describe("SessionTracker", () => {
             toolCalls: [
               {
                 name: "tool1",
-                params: { key: "value1" },
+                params: { name: "value1" },
                 durationMs: 100,
               },
             ],
@@ -1200,7 +1374,7 @@ describe("SessionTracker", () => {
       );
       let parsed = JSON.parse(content);
       expect(parsed.current.toolCalls).toEqual([
-        { name: "tool1", params: { key: "value1" }, durationMs: 100 },
+        { name: "tool1", params: { name: "value1" }, durationMs: 100 },
       ]);
 
       await expect(
@@ -1212,7 +1386,7 @@ describe("SessionTracker", () => {
             toolCalls: [
               {
                 name: "tool2",
-                params: { key: "value2" },
+                params: { name: "value2" },
                 durationMs: 200,
               },
             ],
@@ -1227,8 +1401,8 @@ describe("SessionTracker", () => {
       );
       parsed = JSON.parse(content);
       expect(parsed.current.toolCalls).toEqual([
-        { name: "tool1", params: { key: "value1" }, durationMs: 100 },
-        { name: "tool2", params: { key: "value2" }, durationMs: 200 },
+        { name: "tool1", params: { name: "value1" }, durationMs: 100 },
+        { name: "tool2", params: { name: "value2" }, durationMs: 200 },
       ]);
     });
 
@@ -1287,7 +1461,7 @@ describe("SessionTracker", () => {
       ).toBe(false);
     });
 
-    it("should keep session data in memory when preserving its persisted JSON file", async () => {
+    it("releases memory while preserving the persisted JSON file", async () => {
       await persistSessionFixture(tracker, "preserve-test", {
         current: {
           intent: {
@@ -1302,7 +1476,7 @@ describe("SessionTracker", () => {
 
       tracker.cleanup("preserve-test", { deleteFile: false });
 
-      expect(tracker.hasIntentData("preserve-test")).toBe(true);
+      expect(tracker.hasIntentData("preserve-test")).toBe(false);
       expect(
         fs.existsSync(path.join(tempDir, "sessions", "preserve-test.json")),
       ).toBe(true);
@@ -1396,7 +1570,7 @@ describe("SessionTracker", () => {
       },
     );
 
-    it("should delete expired main and embedded-agent session files only", async () => {
+    it("deletes expired plugin session JSON and preserves embedded-agent files", async () => {
       const nowMs = Date.UTC(2026, 5, 11);
       const dayMs = 24 * 60 * 60 * 1000;
       const sessionsDir = path.join(tempDir, "sessions");
@@ -1526,7 +1700,7 @@ describe("SessionTracker", () => {
         new Date(nowMs - 15 * dayMs),
       );
 
-      expect(tracker.cleanupExpired(nowMs)).toBe(5);
+      expect(tracker.cleanupExpired(nowMs)).toBe(1);
 
       expect(fs.existsSync(expiredFile)).toBe(false);
       expect(tracker.hasIntentData("expired")).toBe(false);
@@ -1534,14 +1708,14 @@ describe("SessionTracker", () => {
       expect(fs.existsSync(freshFile)).toBe(true);
       expect(fs.existsSync(ignoredFile)).toBe(true);
       expect(fs.existsSync(nestedFile)).toBe(true);
-      expect(fs.existsSync(expiredAgentSession)).toBe(false);
+      expect(fs.existsSync(expiredAgentSession)).toBe(true);
       expect(fs.existsSync(boundaryAgentSession)).toBe(true);
       expect(fs.existsSync(freshAgentSession)).toBe(true);
-      expect(fs.existsSync(expiredAgentTrajectory)).toBe(false);
-      expect(fs.existsSync(expiredAgentTrajectoryPath)).toBe(false);
+      expect(fs.existsSync(expiredAgentTrajectory)).toBe(true);
+      expect(fs.existsSync(expiredAgentTrajectoryPath)).toBe(true);
       expect(fs.existsSync(freshAgentTrajectory)).toBe(true);
       expect(fs.existsSync(ignoredAgentFile)).toBe(true);
-      expect(fs.existsSync(expiredOtherAgentSession)).toBe(false);
+      expect(fs.existsSync(expiredOtherAgentSession)).toBe(true);
     });
 
     it("should safely sweep when the sessions directory is missing", () => {
@@ -1744,7 +1918,7 @@ describe("SessionTracker", () => {
       );
       const parsed = JSON.parse(content);
 
-      expect(parsed.current.toolCalls).toEqual([]);
+      expect(parsed.current.toolCalls).toBeUndefined();
     });
 
     it("should handle undefined optional fields", async () => {
@@ -1917,7 +2091,6 @@ describe("SessionTracker", () => {
         params: {
           path: "/repo/src/review-subagent.ts",
           command: `pnpm run test ${"x".repeat(486)}`,
-          urls: "https://example.com/a, https://example.com/b",
           source: "managed",
           keywords: '["review","prompt"]',
           show_stats: "true",

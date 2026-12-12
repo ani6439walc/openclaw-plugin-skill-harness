@@ -1,8 +1,6 @@
-import type { TypeSafeClient } from "@typesafe-ai/sdk";
 import { evaluateSelection } from "./selection-runtime.js";
-import type { OpenClawPluginApi } from "../../api.js";
-import { logger } from "../../api.js";
-import { evaluateTypeSafeBooleanBatch } from "./typesafe-boolean.js";
+import type { OpenClawPluginApi } from "../api.js";
+import { logger } from "../api.js";
 import type {
   ResolvedSkillHarnessPluginConfig,
   RoutingLlmResult,
@@ -22,7 +20,6 @@ export type JevUnifiedRoutingParams = SelectionInput & {
   messageProvider?: string;
   channelId?: string;
   modelRef?: { provider: string; model: string };
-  client?: TypeSafeClient;
   dataRoot?: string;
   signal?: AbortSignal;
   assertActive?: () => void;
@@ -51,14 +48,6 @@ export async function runJevUnifiedRouting(
       signal,
       timeoutMs,
       assertActive: params.assertActive,
-      legacy: () =>
-        evaluateTypeSafeBooleanBatch({
-          batch,
-          endpoint: params.config.decisionModel,
-          client: params.client,
-          signal,
-          timeoutMs,
-        }),
     });
     signal.throwIfAborted();
     params.assertActive?.();

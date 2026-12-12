@@ -1,9 +1,5 @@
 import { formatErrorDiagnostic } from "../error-diagnostics.js";
-import {
-  logger,
-  type OpenClawConfig,
-  type OpenClawPluginApi,
-} from "../../api.js";
+import { logger, type OpenClawConfig, type OpenClawPluginApi } from "../api.js";
 
 export type ConfigMutateFn = (params: {
   mutate: (draft: OpenClawConfig) => void | Promise<void>;

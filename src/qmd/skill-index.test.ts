@@ -15,7 +15,8 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { QMDStore } from "@wei840222/qmd";
-import { resetApiLogger, setApiLogger } from "../../api.js";
+import { resetApiLogger, setApiLogger } from "../api.js";
+import { snapshotSkillSegment } from "./snapshot-metadata.js";
 import { createSkillIndexGc } from "./skill-index-gc.js";
 import type { AvailableSkill } from "../skills/types.js";
 import type { ResolvedQmdConfig } from "../types.js";
@@ -419,7 +420,7 @@ describe("skillIdentityFromDocsPath", () => {
         collection: "skill-references",
       }),
     ).toEqual({
-      skillName: "travel",
+      skillSegment: "travel",
       relativePath: "references/references/body/api.md",
     });
   });
@@ -432,7 +433,7 @@ describe("skillIdentityFromDocsPath", () => {
         collection: "skill-meta",
       }),
     ).toEqual({
-      skillName: "openclaw",
+      skillSegment: "openclaw",
       relativePath: "meta.md",
     });
 
@@ -443,7 +444,7 @@ describe("skillIdentityFromDocsPath", () => {
         collection: "skill-body",
       }),
     ).toEqual({
-      skillName: "git-master",
+      skillSegment: "git-master",
       relativePath: "SKILL.md",
     });
 
@@ -454,7 +455,7 @@ describe("skillIdentityFromDocsPath", () => {
         collection: "skill-references",
       }),
     ).toEqual({
-      skillName: "home-assistant",
+      skillSegment: "home-assistant",
       relativePath: "references/workflows.md",
     });
   });
@@ -467,7 +468,7 @@ describe("skillIdentityFromDocsPath", () => {
         collection: "skill-meta",
       }),
     ).toEqual({
-      skillName: "openclaw",
+      skillSegment: "openclaw",
       relativePath: "meta.md",
     });
   });
@@ -601,26 +602,26 @@ describe("createSkillQmdIndex", () => {
 
   it("keeps a stable fingerprint across skill content changes", () => {
     const first = skillIndexFingerprint({
-      sourceRoots: ["/skills/b", "/skills/a", "/skills/a"],
       embeddingModel: "openai/text-embedding-3-small",
       embeddingDimension: 1536,
+      catalog: "main",
     });
     const same = skillIndexFingerprint({
-      sourceRoots: ["/skills/a", "/skills/b"],
       embeddingModel: "bifrost/text-embedding-3-small",
       embeddingDimension: 1536,
+      catalog: "main",
     });
-    const otherRoot = skillIndexFingerprint({
-      sourceRoots: ["/skills/a"],
+    const conflictGroup = skillIndexFingerprint({
+      catalog: "other",
       embeddingModel: "text-embedding-3-small",
       embeddingDimension: 1536,
     });
 
     expect(same).toBe(first);
-    expect(otherRoot).not.toBe(first);
+    expect(conflictGroup).not.toBe(first);
   });
 
-  it("shares one store and filters results by each agent's allowed skills", async () => {
+  it("shares one store for identical catalogs irrespective of ordering", async () => {
     const root = await mkdtemp(
       path.join(tmpdir(), "skill-harness-shared-qmd-"),
     );
@@ -636,8 +637,16 @@ describe("createSkillQmdIndex", () => {
       body: "beta",
     });
     const search = vi.fn().mockResolvedValue([
-      { body: "---\nskill: alpha\npath: SKILL.md\n---\nalpha", score: 0.9 },
-      { body: "---\nskill: beta\npath: SKILL.md\n---\nbeta", score: 0.8 },
+      {
+        filepath: "qmd://skill-body/alpha/SKILL.md",
+        body: "---\nskill: alpha\npath: SKILL.md\n---\nalpha",
+        score: 0.9,
+      },
+      {
+        filepath: "qmd://skill-body/beta/SKILL.md",
+        body: "---\nskill: beta\npath: SKILL.md\n---\nbeta",
+        score: 0.8,
+      },
     ]);
     const createStore = vi.fn(async () => createStoreDouble({ search }));
     const index = createSkillQmdIndex({
@@ -648,7 +657,7 @@ describe("createSkillQmdIndex", () => {
     });
 
     scheduleSkills(index, "main", [alpha, beta]);
-    scheduleSkills(index, "lite", [beta]);
+    scheduleSkills(index, "lite", [beta, alpha]);
     await waitFor(
       () =>
         index.getStatus("main") === "ready" &&
@@ -669,8 +678,272 @@ describe("createSkillQmdIndex", () => {
 
     expect(createStore).toHaveBeenCalledTimes(1);
     expect(main?.map((hit) => hit.name).sort()).toEqual(["alpha", "beta"]);
-    expect(lite?.map((hit) => hit.name)).toEqual(["beta"]);
+    expect(lite?.map((hit) => hit.name).sort()).toEqual(["alpha", "beta"]);
     await index.close();
+  });
+
+  it("shares linked sources and isolates different winners of the same name", async () => {
+    const root = await mkdtemp(
+      path.join(tmpdir(), "skill-harness-qmd-conflict-"),
+    );
+    roots.push(root);
+    const common = await createSkillFixture({
+      name: "shared",
+      description: "Common identity",
+      body: "Common body",
+    });
+    const override = await createSkillFixture({
+      name: "shared",
+      description: "Private identity",
+      body: "Private body",
+    });
+    const alias = path.join(root, "linked");
+    await symlink(path.dirname(common.location), alias, "dir");
+    const createStore: Parameters<
+      typeof createSkillQmdIndex
+    >[0]["createStore"] = async ({ dbPath }) => {
+      await writeFile(dbPath, "fixture store");
+      return createStoreDouble({});
+    };
+    const openIndex = () =>
+      createSkillQmdIndex({
+        dataRoot: root,
+        config: () => qmdConfig,
+        createStore,
+      });
+    const index = openIndex();
+    try {
+      scheduleSkills(index, "main", [common], ["/workshop/main"]);
+      await waitFor(
+        () => index.getStatus("main") === "ready",
+        "original mapping missing",
+      );
+      scheduleSkills(
+        index,
+        "workshop",
+        [{ ...common, location: path.join(alias, "SKILL.md") }],
+        ["/workshop/workshop"],
+      );
+      await waitFor(
+        () =>
+          index.getStatus("main") === "ready" &&
+          index.getStatus("workshop") === "ready",
+        "shared mapping missing",
+      );
+      scheduleSkills(index, "private", [override], ["/workshop/private"]);
+      await waitFor(
+        () => index.getStatus("private") === "ready",
+        "conflicting mapping missing",
+      );
+      const catalog = path.join(root, "qmd/skills");
+      const mapping = async (agent: string) =>
+        JSON.parse(
+          await readFile(path.join(catalog, "agents", agent + ".json"), "utf8"),
+        );
+      const [main, workshop, isolated] = await Promise.all([
+        mapping("main"),
+        mapping("workshop"),
+        mapping("private"),
+      ]);
+      expect(workshop.fingerprint).toBe(main.fingerprint);
+      expect(workshop.allowedSkillNames).toEqual(["shared"]);
+      expect(isolated.fingerprint).not.toBe(main.fingerprint);
+      const body = (fingerprint: string) =>
+        readFile(
+          path.join(
+            catalog,
+            "indexes",
+            fingerprint,
+            "docs/body/shared/SKILL.md",
+          ),
+          "utf8",
+        );
+      expect(await body(main.fingerprint)).toBe("Common body\n");
+      expect(await body(isolated.fingerprint)).toBe("Private body\n");
+      await index.close();
+
+      const restarted = openIndex();
+      try {
+        scheduleSkills(restarted, "main", [override], ["/workshop/main"]);
+        await vi.waitFor(async () => {
+          expect((await mapping("main")).fingerprint).toBe(
+            isolated.fingerprint,
+          );
+        });
+
+        const third = await createSkillFixture({
+          name: "shared",
+          description: "Third identity",
+          body: "Third body",
+        });
+        scheduleSkills(restarted, "new", [third], ["/workshop/new"]);
+        await waitFor(
+          () => restarted.getStatus("new") === "ready",
+          "new mapping missing",
+        );
+        expect((await mapping("new")).fingerprint).not.toBe(
+          workshop.fingerprint,
+        );
+        expect(await body(workshop.fingerprint)).toBe("Common body\n");
+      } finally {
+        await restarted.close();
+      }
+    } finally {
+      await index.close();
+    }
+  });
+
+  it("attributes colliding legacy path segments only to the catalog that owns the document", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "qmd-evidence-collision-"));
+    roots.push(root);
+    const longName = "long-skill-".repeat(20);
+    const literalName = safePathSegment(longName);
+    const long = await createSkillFixture({
+      name: longName,
+      description: "Long catalog entry",
+      body: "owner evidence",
+    });
+    const literal = await createSkillFixture({
+      name: literalName,
+      description: "Literal digest",
+      body: "different directory evidence",
+    });
+    const createStore: Parameters<
+      typeof createSkillQmdIndex
+    >[0]["createStore"] = async ({ dbPath }) => {
+      const bodyRoot = path.join(path.dirname(dbPath), "docs", "body");
+      return createStoreDouble({
+        search: vi.fn(async ({ collection }) =>
+          collection === "skill-body"
+            ? Promise.all(
+                (await fsPromises.readdir(bodyRoot)).map(async (segment) => ({
+                  filepath: "qmd://skill-body/" + segment + "/SKILL.md",
+                  body: await readFile(
+                    path.join(bodyRoot, segment, "SKILL.md"),
+                    "utf8",
+                  ),
+                  score: 1,
+                })),
+              )
+            : [],
+        ),
+      });
+    };
+    const index = createSkillQmdIndex({
+      dataRoot: root,
+      config: () => qmdConfig,
+      createStore,
+    });
+    try {
+      scheduleSkills(index, "main", [long, literal]);
+      scheduleSkills(index, "other", [literal]);
+      await vi.waitFor(() => {
+        expect(index.getStatus("main")).toBe("ready");
+        expect(index.getStatus("other")).toBe("ready");
+      });
+      const search = (agentId: string, visibleSkills: AvailableSkill[]) =>
+        index.search({
+          agentId,
+          visibleSkills,
+          query: "evidence",
+          limit: 5,
+          includeEvidence: true,
+        });
+      const main = await search("main", [long, literal]);
+      expect(main).toHaveLength(2);
+      expect(main?.find((hit) => hit.name === longName)?.evidence).toEqual([
+        expect.objectContaining({
+          path: "SKILL.md",
+          snippet: "owner evidence",
+        }),
+      ]);
+      expect(await search("other", [literal])).toEqual([
+        expect.objectContaining({
+          name: literalName,
+          evidence: [
+            expect.objectContaining({
+              snippet: "different directory evidence",
+            }),
+          ],
+        }),
+      ]);
+      // A published mapping may briefly outlive a same-name source change.
+      expect(
+        await search("main", [{ ...literal, name: longName }, literal]),
+      ).toBeUndefined();
+    } finally {
+      await index.close();
+    }
+  });
+
+  it("recalls a body-only match ahead of higher-scoring documents outside the visible catalog", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "qmd-visible-recall-"));
+    roots.push(root);
+    const query = "quartz resonance";
+    const visible = await createSkillFixture({
+      name: "operator-notes",
+      description: "General advice",
+      body: query + " from the visible skill",
+    });
+    const privateSkills = Array.from({ length: 45 }, (_, i) => ({
+      ...visible,
+      name: "private-" + i,
+    }));
+    const createStore: Parameters<
+      typeof createSkillQmdIndex
+    >[0]["createStore"] = async ({ dbPath }) => {
+      const bodyRoot = path.join(path.dirname(dbPath), "docs", "body");
+      return createStoreDouble({
+        search: vi.fn(async ({ collection, limit }) => {
+          if (collection !== "skill-body") return [];
+          const results = await Promise.all(
+            (await fsPromises.readdir(bodyRoot)).map(async (segment) => ({
+              filepath: "qmd://skill-body/" + segment + "/SKILL.md",
+              body: await readFile(
+                path.join(bodyRoot, segment, "SKILL.md"),
+                "utf8",
+              ),
+              score: segment.startsWith("private-") ? 0.99 : 0.1,
+            })),
+          );
+          return results
+            .filter((hit) => hit.body.includes(query))
+            .sort((a, b) => b.score - a.score)
+            .slice(0, limit);
+        }),
+      });
+    };
+    const index = createSkillQmdIndex({
+      dataRoot: root,
+      config: () => qmdConfig,
+      createStore,
+    });
+    try {
+      scheduleSkills(index, "main", [visible]);
+      scheduleSkills(index, "other", [visible, ...privateSkills]);
+      await vi.waitFor(() => {
+        expect(index.getStatus("main")).toBe("ready");
+        expect(index.getStatus("other")).toBe("ready");
+      });
+      const search = (agentId: string) =>
+        index.search({ agentId, query, limit: 1, includeEvidence: true });
+      expect(await search("other")).toEqual([
+        expect.objectContaining({ name: expect.stringMatching(/^private-/u) }),
+      ]);
+      expect(await search("main")).toEqual([
+        expect.objectContaining({
+          name: "operator-notes",
+          evidence: [
+            expect.objectContaining({
+              collection: "skill-body",
+              snippet: query + " from the visible skill",
+            }),
+          ],
+        }),
+      ]);
+    } finally {
+      await index.close();
+    }
   });
 
   it("restores persisted allowed skills before the first scheduled refresh", async () => {
@@ -679,9 +952,9 @@ describe("createSkillQmdIndex", () => {
     );
     roots.push(root);
     const fingerprint = skillIndexFingerprint({
-      sourceRoots: ["/shared-skills"],
       embeddingModel: qmdConfig.embedding.model,
       embeddingDimension: qmdConfig.embedding.dimension,
+      catalog: "fixture",
     });
     const indexRoot = path.join(root, "qmd", "skills", "indexes", fingerprint);
     await mkdir(path.join(indexRoot, "docs"), { recursive: true });
@@ -696,15 +969,23 @@ describe("createSkillQmdIndex", () => {
     await writeFile(
       path.join(root, "qmd", "skills", "agents", "main.json"),
       JSON.stringify({
-        schemaVersion: 1,
+        schemaVersion: 2,
         fingerprint,
         allowedSkillNames: ["beta"],
       }),
       "utf8",
     );
     const search = vi.fn().mockResolvedValue([
-      { body: "---\nskill: alpha\npath: SKILL.md\n---\nalpha", score: 1 },
-      { body: "---\nskill: beta\npath: SKILL.md\n---\nbeta", score: 0.9 },
+      {
+        filepath: "qmd://skill-body/alpha/SKILL.md",
+        body: "---\nskill: alpha\npath: SKILL.md\n---\nalpha",
+        score: 1,
+      },
+      {
+        filepath: "qmd://skill-body/beta/SKILL.md",
+        body: "---\nskill: beta\npath: SKILL.md\n---\nbeta",
+        score: 0.9,
+      },
     ]);
     const index = createSkillQmdIndex({
       dataRoot: root,
@@ -912,6 +1193,7 @@ describe("createSkillQmdIndex", () => {
     const store = createStoreDouble({
       search: vi.fn().mockResolvedValue([
         {
+          filepath: "qmd://skill-body/partial/SKILL.md",
           body: "---\nskill: partial\npath: SKILL.md\n---\npartial",
           score: 1,
         },
@@ -1081,6 +1363,7 @@ describe("createSkillQmdIndex", () => {
         if (collection === "skill-meta") {
           return [
             {
+              filepath: "qmd://skill-meta/travel-planning/meta.md",
               body: `---\nskill: travel-planning\nkind: meta\npath: meta.md\n---\nPlan trips`,
               score: 0.4,
               explain: { vectorScores: [0.41], ftsScores: [0.72] },
@@ -1090,6 +1373,7 @@ describe("createSkillQmdIndex", () => {
         if (collection === "skill-body") {
           return [
             {
+              filepath: "qmd://skill-body/code-review/SKILL.md",
               body: `---\nskill: code-review\nkind: body\npath: SKILL.md\n---\nCheck diffs carefully.`,
               score: 0.9,
               explain: { vectorScores: [0.86] },
@@ -1099,6 +1383,7 @@ describe("createSkillQmdIndex", () => {
         if (collection === "skill-references") {
           return [
             {
+              filepath: "qmd://skill-references/travel-planning/airports.md",
               body: `---\nskill: travel-planning\nkind: reference\npath: references/airports.md\n---\nAirport codes`,
               score: 0.95,
               explain: { ftsScores: [0.93] },
@@ -1236,11 +1521,15 @@ describe("createSkillQmdIndex", () => {
       description: "Long skill",
       body: "Body",
     });
-    const segment = safePathSegment(name);
-    expect(segment).toHaveLength(24);
+    const segment = snapshotSkillSegment(name);
+    expect(segment).toHaveLength(65);
     const hits = vi.fn(async ({ collection }: { collection: string }) => [
       { filepath: `qmd://${collection}/${segment}/SKILL.md`, score: 0.9 },
-      { filepath: `qmd://${collection}/unknown-hash/SKILL.md`, score: 0.9 },
+      {
+        filepath: `qmd://${collection}/unknown-hash/SKILL.md`,
+        body: "---\nskill: " + name + "\n---\nforeign",
+        score: 0.9,
+      },
     ]);
     const store = createStoreDouble({ search: hits });
     const index = createSkillQmdIndex({
@@ -1631,6 +1920,7 @@ describe("createSkillQmdIndex", () => {
         embed: vi.fn(() => promise),
         search: vi.fn().mockResolvedValue([
           {
+            filepath: "qmd://skill-meta/lock-safe/meta.md",
             body: `---\nskill: lock-safe\nkind: meta\npath: meta.md\n---\nLock safe skill`,
             score: 0.8,
           },
@@ -1642,6 +1932,7 @@ describe("createSkillQmdIndex", () => {
       return createStoreDouble({
         search: vi.fn().mockResolvedValue([
           {
+            filepath: "qmd://skill-meta/lock-safe/meta.md",
             body: `---\nskill: lock-safe\nkind: meta\npath: meta.md\n---\nLock safe skill`,
             score: 0.8,
           },
@@ -1729,6 +2020,7 @@ describe("createSkillQmdIndex", () => {
         createStoreDouble({
           search: vi.fn().mockResolvedValue([
             {
+              filepath: "qmd://skill-meta/lease-busy/meta.md",
               body: `---\nskill: lease-busy\nkind: meta\npath: meta.md\n---\nLease busy skill`,
               score: 0.7,
             },
@@ -1775,6 +2067,187 @@ describe("createSkillQmdIndex", () => {
     expect(createStore).toHaveBeenCalledTimes(2);
 
     await index.close();
+  });
+});
+
+describe("qmd catalog retries without periodic refresh", () => {
+  async function setup(stores: QMDStore[]) {
+    const root = await mkdtemp(path.join(tmpdir(), "qmd-catalog-retries-"));
+    roots.push(root);
+    const [a, b] = await Promise.all(
+      ["alpha", "beta"].map((name) =>
+        createSkillFixture({ name, description: name, body: "body" }),
+      ),
+    );
+    type Timer = { dueAt: number; run: () => void };
+    const timers = new Set<Timer>();
+    const owner = new AsyncLocalStorage<"index">();
+    const index = createSkillQmdIndex({
+      dataRoot: root,
+      config: () => ({ ...qmdConfig, indexRefreshIntervalSeconds: 0 }),
+      createStore: async () => {
+        const store = stores.shift();
+        if (!store) throw new Error("Unexpected QMD store open");
+        return store;
+      },
+      runInBackgroundContext: (run) => owner.run("index", run),
+      nowMs: () => nowMs,
+      setTimer: (run, delayMs) => {
+        expect(owner.getStore()).toBe("index");
+        const timer = { dueAt: nowMs + delayMs, run };
+        timers.add(timer);
+        return timer;
+      },
+      clearTimer: (timer) => {
+        timers.delete(timer as Timer);
+      },
+    });
+    const catalog = path.join(root, "qmd", "skills");
+    return {
+      index,
+      timers,
+      schedule: (skill: AvailableSkill) =>
+        scheduleSkills(index, "main", [skill]),
+      mapping: async () =>
+        JSON.parse(
+          await readFile(path.join(catalog, "agents", "main.json"), "utf8"),
+        ) as {
+          fingerprint: string;
+          allowedSkillNames: string[];
+        },
+      leases: (fingerprint: string) =>
+        readdir(path.join(catalog, "leases", fingerprint)),
+      async advanceTo(time: number) {
+        nowMs = time;
+        for (const timer of timers) {
+          if (timer.dueAt > time) continue;
+          timers.delete(timer);
+          await timer.run();
+        }
+      },
+      a: a!,
+      b: b!,
+    };
+  }
+
+  it("holds the lease on a failed close and releases it after the idle retry", async () => {
+    const close = vi
+      .fn()
+      .mockResolvedValue(undefined)
+      .mockRejectedValueOnce(new Error("temporary close failure"));
+    const f = await setup([
+      createStoreDouble({ close }),
+      createStoreDouble({}),
+    ]);
+    try {
+      f.schedule(f.a);
+      await waitFor(
+        () => f.index.getStatus("main") === "ready",
+        "catalog A not published",
+      );
+      const { fingerprint } = await f.mapping();
+      f.schedule(f.b);
+      await waitFor(
+        () => f.timers.size === 1 && f.index.getStatus("main") === "ready",
+        "retirement retry not armed",
+      );
+      expect(close).toHaveBeenCalledTimes(1);
+      expect(await f.leases(fingerprint)).toHaveLength(1);
+
+      const deadline = [...f.timers][0]!.dueAt;
+      await f.advanceTo(deadline - 1);
+      expect(close).toHaveBeenCalledTimes(1);
+      await f.advanceTo(deadline);
+      expect(close).toHaveBeenCalledTimes(2);
+      expect(await f.leases(fingerprint)).toHaveLength(0);
+    } finally {
+      await f.index.close();
+      expect(f.timers.size).toBe(0);
+    }
+  });
+
+  it("cancels retirement when an agent references the catalog again", async () => {
+    const close = vi
+      .fn()
+      .mockResolvedValue(undefined)
+      .mockRejectedValueOnce(new Error("temporary close failure"));
+    const f = await setup([
+      createStoreDouble({ close }),
+      createStoreDouble({}),
+    ]);
+    try {
+      f.schedule(f.a);
+      await waitFor(
+        () => f.index.getStatus("main") === "ready",
+        "catalog A not published",
+      );
+      const { fingerprint } = await f.mapping();
+      f.schedule(f.b);
+      await waitFor(
+        () => f.timers.size === 1 && f.index.getStatus("main") === "ready",
+        "retirement retry not armed",
+      );
+      const deadline = [...f.timers][0]!.dueAt;
+
+      f.schedule(f.a);
+      await waitFor(
+        () => f.timers.size === 0 && f.index.getStatus("main") === "ready",
+        "catalog A was not referenced again",
+      );
+      expect((await f.mapping()).fingerprint).toBe(fingerprint);
+      await f.advanceTo(deadline);
+      expect(close).toHaveBeenCalledOnce();
+      expect(await f.leases(fingerprint)).toHaveLength(1);
+    } finally {
+      await f.index.close();
+      expect(f.timers.size).toBe(0);
+    }
+  });
+
+  it("rearms catalog A for its original deadline after switching A to B to A", async () => {
+    const update = vi
+      .fn()
+      .mockResolvedValue({})
+      .mockRejectedValueOnce(new Error("temporary update failure"));
+    const f = await setup([
+      createStoreDouble({ update }),
+      createStoreDouble({}),
+      createStoreDouble({ update }),
+    ]);
+    try {
+      f.schedule(f.a);
+      await waitFor(
+        () => f.timers.size === 1 && f.index.getStatus("main") === "failed",
+        "catalog A retry not armed",
+      );
+      const original = [...f.timers][0]!;
+      f.schedule(f.b);
+      await waitFor(
+        () => f.timers.size === 0 && f.index.getStatus("main") === "ready",
+        "catalog B not published",
+      );
+      expect((await f.mapping()).allowedSkillNames).toEqual(["beta"]);
+
+      await f.advanceTo(original.dueAt - 1_000);
+      f.schedule(f.a);
+      await waitFor(
+        () => f.timers.size === 1,
+        "returning catalog A did not rearm its retry",
+      );
+      expect([...f.timers][0]).not.toBe(original);
+      expect([...f.timers][0]!.dueAt).toBe(original.dueAt);
+      await f.advanceTo(original.dueAt - 1);
+      expect(update).toHaveBeenCalledTimes(1);
+      expect(f.index.getStatus("main")).toBe("failed");
+
+      await f.advanceTo(original.dueAt);
+      expect(update).toHaveBeenCalledTimes(2);
+      expect(f.index.getStatus("main")).toBe("ready");
+      expect((await f.mapping()).allowedSkillNames).toEqual(["alpha"]);
+    } finally {
+      await f.index.close();
+      expect(f.timers.size).toBe(0);
+    }
   });
 });
 
@@ -2031,6 +2504,7 @@ describe("qmd skill connection lifecycle", () => {
       );
       const pending = deferred<{}>();
       update.mockReturnValueOnce(pending.promise);
+      await writeFile(fixture.skill.location, "Updated refresh fixture");
       scheduleSkills(fixture.index, "main", [fixture.skill]);
       await waitFor(
         () => update.mock.calls.length === 2,

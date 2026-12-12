@@ -96,7 +96,9 @@ describe("skill adoption evidence", () => {
       });
       const state = tracker.getCurrentState("session")!;
       expect(state.skillsUsed?.length ?? 0).toBe(adopted ? 1 : 0);
-      expect(StatsAggregator.create(root).record("session", state)).toBe(true);
+      expect(await StatsAggregator.create(root).record("session", state)).toBe(
+        true,
+      );
       const stats = JSON.parse(
         fs.readFileSync(path.join(root, "stats.json"), "utf8"),
       );

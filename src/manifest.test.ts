@@ -4,10 +4,10 @@ import { describe, expect, it } from "vitest";
 import { createJsonSchemaValidatorProvider } from "openclaw/plugin-sdk/json-schema-validator";
 
 const manifest = JSON.parse(
-  fs.readFileSync(new URL("./openclaw.plugin.json", import.meta.url), "utf-8"),
+  fs.readFileSync(new URL("../openclaw.plugin.json", import.meta.url), "utf-8"),
 );
 const packageJson = JSON.parse(
-  fs.readFileSync(new URL("./package.json", import.meta.url), "utf-8"),
+  fs.readFileSync(new URL("../package.json", import.meta.url), "utf-8"),
 );
 
 describe("skill-harness manifest", () => {
@@ -316,27 +316,13 @@ describe("skill-harness manifest", () => {
     });
   });
 
-  it("exposes independent optional model endpoints and rejects retired root jev", () => {
-    expect(manifest.configSchema.required).toEqual(["qmd"]);
-    expect(manifest.configSchema.additionalProperties).toBe(false);
-    expect(manifest.configSchema.properties).not.toHaveProperty("jev");
-    for (const endpoint of [
-      manifest.configSchema.properties.decisionModel,
-      manifest.configSchema.properties.qmd.properties.jev,
-    ]) {
-      expect(endpoint.type).toBe("object");
-      expect(endpoint.required).toEqual(["model"]);
-      expect(endpoint.additionalProperties).toBe(false);
-      expect(endpoint.properties.model).toMatchObject({
-        type: "string",
-        minLength: 1,
-        pattern: "\\S",
-      });
-      expect(Object.keys(endpoint.properties)).toEqual([
-        "baseUrl",
-        "model",
-        "apiKey",
-      ]);
-    }
+  it("exposes only the QMD endpoint and agent/chat-type scope keys", () => {
+    const properties = manifest.configSchema.properties;
+    expect(properties).not.toHaveProperty("decisionModel");
+    expect(properties).not.toHaveProperty("jev");
+    expect(properties.qmd.properties.jev.required).toEqual(["model"]);
+    expect(Object.keys(properties.routing.properties.scope.properties)).toEqual(
+      ["agents", "chatTypes"],
+    );
   });
 });

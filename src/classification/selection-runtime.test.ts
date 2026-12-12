@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
-import type { OpenClawPluginApi } from "../../api.js";
-import { logger } from "../../api.js";
-import { evaluateSelection, selectDecisionRoute } from "./selection-runtime.js";
+import type { OpenClawPluginApi } from "../api.js";
+import { logger } from "../api.js";
+import { evaluateSelection } from "./selection-runtime.js";
 
 const batch = {
   state: { latest_message: "Review changes" },
@@ -14,7 +14,6 @@ const result = {
 
 function fixture(agentModel: unknown, globalModel: unknown) {
   const evaluate = vi.fn().mockResolvedValue({ status: "ok", result });
-  const legacy = vi.fn().mockResolvedValue(result);
   const api = {
     config: {
       agents: {
@@ -27,7 +26,6 @@ function fixture(agentModel: unknown, globalModel: unknown) {
   return {
     api,
     evaluate,
-    legacy,
     agentId: "main",
     batch,
     timeoutMs: 60_000,
@@ -36,20 +34,7 @@ function fixture(agentModel: unknown, globalModel: unknown) {
 }
 
 describe("Decision selection runtime", () => {
-  it("does not read the global model for explicit-empty agent selection", () => {
-    const global = vi.fn(() => "typesafe/host");
-    expect(selectDecisionRoute(" ", global)).toBe("legacy");
-    expect(global).not.toHaveBeenCalled();
-  });
-
-  it.each([undefined, null, 12])(
-    "inherits the global model for non-string agent setting %j",
-    (agent) => {
-      expect(selectDecisionRoute(agent, () => "typesafe/host")).toBe("host");
-    },
-  );
-
-  it.each(["typesafe/agent", undefined])(
+  it.each(["typesafe/agent", undefined, null, 12])(
     "uses host once with owning agent and a capped deadline",
     async (agentModel) => {
       const f = fixture(agentModel, "typesafe/global");
@@ -64,17 +49,15 @@ describe("Decision selection runtime", () => {
           rubricVersion: "2",
         }),
       );
-      expect(f.legacy).not.toHaveBeenCalled();
     },
   );
 
   it.each(["", "  "])(
-    "selects only the plugin adapter when the agent disables host with %j",
+    "skips native selection when the agent suppresses the default with %j",
     async (agentModel) => {
       const f = fixture(agentModel, "typesafe/global");
-      await evaluateSelection(f);
+      await expect(evaluateSelection(f)).resolves.toBeUndefined();
       expect(f.evaluate).not.toHaveBeenCalled();
-      expect(f.legacy).toHaveBeenCalledOnce();
     },
   );
 
@@ -87,12 +70,10 @@ describe("Decision selection runtime", () => {
       f.evaluate.mockResolvedValue(response);
       expect(await evaluateSelection(f)).toBeUndefined();
       expect(f.evaluate).toHaveBeenCalledOnce();
-      expect(f.legacy).not.toHaveBeenCalled();
     }
     const f = fixture("typesafe/agent", undefined);
     f.evaluate.mockRejectedValue(new Error("private provider payload"));
     expect(await evaluateSelection(f)).toBeUndefined();
-    expect(f.legacy).not.toHaveBeenCalled();
   });
 
   it("reports allowlisted host reasons without logging untrusted provider values", async () => {
@@ -130,7 +111,6 @@ describe("Decision selection runtime", () => {
       const f = fixture("typesafe/agent", undefined);
       expect(await evaluateSelection({ ...f, batch: input })).toBeUndefined();
       expect(f.evaluate).not.toHaveBeenCalled();
-      expect(f.legacy).not.toHaveBeenCalled();
     }
   });
 
@@ -175,7 +155,6 @@ describe("Decision selection runtime", () => {
     complete({ status: "ok", result });
     await expect(pending).rejects.toThrow();
     expect(f.evaluate).toHaveBeenCalledOnce();
-    expect(f.legacy).not.toHaveBeenCalled();
   });
 
   it("never admits an already aborted operation or starts fallback after cancellation", async () => {
@@ -186,6 +165,5 @@ describe("Decision selection runtime", () => {
       evaluateSelection({ ...f, signal: controller.signal }),
     ).rejects.toThrow();
     expect(f.evaluate).not.toHaveBeenCalled();
-    expect(f.legacy).not.toHaveBeenCalled();
   });
 });

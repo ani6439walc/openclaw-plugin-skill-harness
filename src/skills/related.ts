@@ -1,5 +1,5 @@
 import { canonicalIdentity } from "../normalize.js";
-import type { OpenClawPluginApi } from "../../api.js";
+import type { OpenClawPluginApi } from "../api.js";
 import {
   resolvePluginDataRoot,
   resolveStateDirFromApi,

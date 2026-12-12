@@ -1,8 +1,8 @@
-import type { OpenClawPluginApi } from "../../api.js";
+import type { OpenClawPluginApi } from "../api.js";
 import type { ReviewToolRegistry } from "../review/tool-bindings.js";
 import type { ResolvedSkillHarnessPluginConfig } from "../types.js";
-import type { defaultTracker } from "../session/index.js";
-import type { defaultStatsAggregator } from "../stats/index.js";
+import type { SessionTracker } from "../session/index.js";
+import type { StatsAggregator } from "../stats/index.js";
 import type { IntentReviewLogWriter } from "../review/log-writer.js";
 import type {
   ReviewSubagentResult,
@@ -12,12 +12,8 @@ import type {
   IntentReviewScheduler,
   ReviewSchedulerLike,
 } from "../review/scheduler.js";
-import type {
-  JevUnifiedRoutingParams,
-  runJevUnifiedRouting,
-} from "../classification/index.js";
+import type { JevUnifiedRoutingParams } from "../classification/index.js";
 import type { RoutingLlmResult } from "../types.js";
-import type { resolveSkillInventory } from "../skills/indexer.js";
 import type { SkillQmdIndex } from "../qmd/skill-index.js";
 import type { ToolFallbackRegistry } from "./tool-fallback-registry.js";
 import type {
@@ -126,12 +122,6 @@ export interface PluginHookSessionEndEvent {
 export interface PendingToolCall {
   name: string;
   params: Record<string, unknown>;
-  ctx: {
-    sessionId?: string;
-    agentId?: string;
-    sessionKey?: string;
-    runId?: string;
-  };
   association: TurnAssociation;
 }
 
@@ -139,9 +129,8 @@ export type HookDeps = {
   api: OpenClawPluginApi;
   config: () => ResolvedSkillHarnessPluginConfig;
   refreshLiveConfigFromRuntime: () => void;
-  tracker?: typeof defaultTracker;
-  statsAggregator?: typeof defaultStatsAggregator;
-  skillInventoryResolver?: typeof resolveSkillInventory;
+  tracker?: SessionTracker;
+  statsAggregator?: StatsAggregator;
   reviewSkillResolver?: typeof import("../skills/indexer.js").listAvailableSkills;
   clock?: () => Date;
   qmdSkillIndex?: SkillQmdIndex;
@@ -159,10 +148,6 @@ export type HookDeps = {
   routingSelector?: (
     params: JevUnifiedRoutingParams,
   ) => Promise<RoutingLlmResult | undefined>;
-  routingSubagent?: (
-    params: JevUnifiedRoutingParams,
-  ) => Promise<RoutingLlmResult | undefined>;
-  classifier?: (params: unknown) => Promise<RoutingLlmResult | undefined>;
   reviewLogWriter?: Pick<
     IntentReviewLogWriter,
     "record" | "inspectionOffsetsForEvent"
@@ -170,7 +155,7 @@ export type HookDeps = {
   getWorkingSetSkills?: (agentId: string) => string[] | Promise<string[]>;
 
   bundledSkillsDir?: string;
-  nativeBundledSkillsDir?: Promise<string | undefined>;
+  getNativeBundledSkillsDir?: () => Promise<string | undefined | null>;
   getSharedRoots?: () => readonly string[];
   dataRoot?: string;
   turnAssociations?: TurnAssociationRegistry;

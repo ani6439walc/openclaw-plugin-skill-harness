@@ -83,6 +83,49 @@ describe("skill index maintenance lifecycle", () => {
     expect(await exists(await indexPath())).toBe(true);
   });
 
+  it("ages out superseded per-agent indexes without touching other plugin state", async () => {
+    const skillsRoot = path.join(root, "qmd/skills");
+    const oldFingerprint = "c".repeat(64);
+    const old = path.join(skillsRoot, "indexes", oldFingerprint);
+    await fs.mkdir(path.join(old, "docs"), { recursive: true });
+    await fs.writeFile(
+      path.join(old, "skill-search.sqlite"),
+      "fixture old store",
+    );
+    await fs.mkdir(path.join(skillsRoot, "agents"), { recursive: true });
+    await fs.writeFile(
+      path.join(skillsRoot, "agents/main.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        fingerprint: oldFingerprint,
+        allowedSkillNames: [],
+      }),
+    );
+    const sentinels = ["skill-relations", "review.json", "stats.json"].map(
+      (name) => path.join(root, name),
+    );
+    await Promise.all(
+      sentinels.map((file) => fs.writeFile(file, "fixture state")),
+    );
+    const { index } = fixture();
+    // The old published mapping is available on startup. Wait for replacement.
+    index.schedule("main", { skills: [] });
+    await vi.waitFor(async () => {
+      expect(await indexPath()).not.toBe(old);
+    });
+    await index.maintenance!();
+    const gcFile = path.join(skillsRoot, "gc.json");
+    expect(
+      JSON.parse(await fs.readFile(gcFile, "utf8")).orphanSince[oldFingerprint],
+    ).toBe(now);
+    now += SKILL_INDEX_GC_GRACE_MS;
+    await index.maintenance!();
+    expect(await exists(old)).toBe(false);
+    expect(
+      await Promise.all(sentinels.map((file) => fs.readFile(file, "utf8"))),
+    ).toEqual(sentinels.map(() => "fixture state"));
+  });
+
   it("does not alias internal metadata when agent IDs contain dots", async () => {
     const { index } = fixture();
     await build(index);
@@ -114,16 +157,29 @@ describe("skill index maintenance lifecycle", () => {
     await fs.mkdir(orphan);
     store.close.mockRejectedValue(new Error("close failed"));
     active = [];
-    await index.maintenance!();
-    now += SKILL_INDEX_GC_GRACE_MS;
-    await index.maintenance!();
-    expect(store.close).toHaveBeenCalledTimes(2);
-    expect(await exists(dir)).toBe(true);
-    expect(await exists(path.join(root, "qmd/skills/agents/main.json"))).toBe(
-      true,
-    );
-    expect(await exists(orphan)).toBe(false);
-    store.close.mockResolvedValue(undefined);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      await index.maintenance!();
+      now += SKILL_INDEX_GC_GRACE_MS;
+      await index.maintenance!();
+      expect(store.close).toHaveBeenCalledOnce();
+      expect(vi.getTimerCount()).toBe(1);
+      await vi.advanceTimersToNextTimerAsync();
+      expect(store.close).toHaveBeenCalledTimes(2);
+      expect(await exists(dir)).toBe(true);
+      expect(await exists(path.join(root, "qmd/skills/agents/main.json"))).toBe(
+        true,
+      );
+      expect(await exists(orphan)).toBe(false);
+    } finally {
+      store.close.mockResolvedValue(undefined);
+      try {
+        await index.close();
+        expect(vi.getTimerCount()).toBe(0);
+      } finally {
+        vi.useRealTimers();
+      }
+    }
   });
 
   it("keeps a shared index and retires only the removed agent mapping", async () => {

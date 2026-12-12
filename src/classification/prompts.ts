@@ -6,21 +6,6 @@ import {
 } from "../constants.js";
 import type { AvailableSkill } from "../types.js";
 
-export function normalizeKeywords(value: unknown): string[] {
-  if (!Array.isArray(value)) return [];
-  const seen = new Set<string>();
-  const keywords: string[] = [];
-  for (const item of value) {
-    if (typeof item !== "string") continue;
-    const keyword = item.trim().toLowerCase().replace(/\s+/g, " ");
-    if (!keyword || seen.has(keyword)) continue;
-    seen.add(keyword);
-    keywords.push(keyword);
-    if (keywords.length === 8) break;
-  }
-  return keywords;
-}
-
 function formatField(value: string | null | undefined): string {
   return (value ?? "")
     .replace(/[\s\u0085]+/gu, " ")
@@ -58,20 +43,12 @@ function formatSkillList(
   return lines.join("\n");
 }
 
-export function formatMatchedSkills(skills: readonly AvailableSkill[]): string {
-  return formatSkillList(skills);
-}
-
-export { formatMatchedSkills as formatInputMatchedSkills };
-
 export function buildRoutingContext(params: {
   matchedSkills?: readonly AvailableSkill[];
-  inputMatchedSkills?: readonly AvailableSkill[];
   relationDecisions?: readonly RelationDecision[];
   relationRelevanceThreshold?: number;
 }): string {
-  const matchedSkills: readonly AvailableSkill[] =
-    params.matchedSkills ?? params.inputMatchedSkills ?? [];
+  const matchedSkills: readonly AvailableSkill[] = params.matchedSkills ?? [];
   if (!matchedSkills.length) return "";
   const skills = formatSkillList(
     matchedSkills,

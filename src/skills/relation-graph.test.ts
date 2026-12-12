@@ -221,61 +221,6 @@ it("replays ontology shallow updates, duplicate edges, deletion and unrelate exa
     ).relations,
   ).toEqual([]);
 });
-it("round trips with pinned upstream ontology 1.0.4 including CLI query and validation", async () => {
-  const upstream = fileURLToPath(
-    new URL("./fixtures/ontology-1.0.4/ontology.py", import.meta.url),
-  );
-  expect(
-    createHash("sha256")
-      .update(await fs.readFile(upstream))
-      .digest("hex"),
-  ).toBe("25e10809ab4f809f2fd3b475989a882e6fcdd9127655ec40fccf44d10f0c0491");
-  const { edge } = await fixture();
-  await appendImportedRelations(root, [edge]);
-  const file = relationGraphPath(root),
-    schema = path.join(path.dirname(file), "schema.yaml");
-  const script = `import importlib.util,json,sys\nspec=importlib.util.spec_from_file_location('ontology',sys.argv[1]); m=importlib.util.module_from_spec(spec);spec.loader.exec_module(m)\np=sys.argv[2]\n# Parse YAML with the project's existing parser; no Python dependency.\nm.load_schema=lambda _: json.loads(sys.argv[4])\ne,r=m.load_graph(p)\nassert len(e)==2 and len(r)==1 and r[0]['properties']['reason']=='helpful'\nassert m.validate_graph(p,sys.argv[3])==[]\na,b=list(e)\nm.update_entity(a,{'extra':True},p)\nm.create_relation(a,'related',b,{},p)\nm.create_relation(a,'related',b,{},p)\nm.append_op(p,{'op':'unrelate','from':a,'rel':'related','to':b})\nm.delete_entity(b,p)\ne,r=m.load_graph(p)\nprint(json.dumps({'entities':e,'relations':r}))`;
-  const output = JSON.parse(
-    execFileSync(
-      "python3",
-      [
-        "-S",
-        "-B",
-        "-c",
-        script,
-        upstream,
-        file,
-        schema,
-        JSON.stringify(
-          matter(`---\n${await fs.readFile(schema, "utf8")}---\n`).data,
-        ),
-      ],
-      {
-        cwd: root,
-        encoding: "utf8",
-      },
-    ),
-  );
-  const replay = replayRelationGraph(await fs.readFile(file, "utf8"));
-  expect(Object.fromEntries(replay.entities)).toEqual(output.entities);
-  expect(replay.relations).toEqual(output.relations);
-  const args = ["--graph", file];
-  for (const command of [
-    ["list", "--type", "Skill"],
-    ["query", "--type", "Skill", "--where", JSON.stringify({ name: "a" })],
-    ["related", "--id", edge.from.id],
-  ]) {
-    expect(() =>
-      JSON.parse(
-        execFileSync("python3", ["-B", upstream, ...command, ...args], {
-          cwd: root,
-          encoding: "utf8",
-        }),
-      ),
-    ).not.toThrow();
-  }
-  expect(relationSchema).not.toContain("acyclic");
-});
 
 it("never exposes dangling endpoints, unsupported versions or invalid score records", async () => {
   const { a, b, edge } = await fixture();

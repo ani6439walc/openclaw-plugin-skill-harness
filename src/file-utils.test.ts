@@ -10,8 +10,6 @@ import {
   sessionsDirPath,
   sessionsPath,
   statsPath,
-  agentWorkspacePath,
-  agentSessionsPath,
   packageRoot,
   readJsonFile,
   readProcessStartTime,
@@ -181,13 +179,6 @@ describe("plugin data paths", () => {
     );
     expect(statsPath(dataRoot)).toBe(path.join(dataRoot, "stats.json"));
     expect(reviewLogPath(dataRoot)).toBe(path.join(dataRoot, "review.json"));
-    expect(agentWorkspacePath(dataRoot)).toBe(path.join(dataRoot, "workspace"));
-    expect(agentSessionsPath(dataRoot, "intention")).toBe(
-      path.join(dataRoot, "agents", "intention", "sessions"),
-    );
-    expect(agentSessionsPath(dataRoot, "review")).toBe(
-      path.join(dataRoot, "agents", "review", "sessions"),
-    );
   });
 
   it("preserves the package-root sessions-path default", () => {

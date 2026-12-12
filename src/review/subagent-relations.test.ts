@@ -2,7 +2,7 @@ import * as fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { logger, type OpenClawPluginApi } from "../../api.js";
+import { logger, type OpenClawPluginApi } from "../api.js";
 import { resolveConfig } from "../config.js";
 import { registerRelationSource } from "../skills/relation-sources.js";
 import {
@@ -78,8 +78,7 @@ async function fixture() {
     dedupeKey: "compose-data",
     summary: "Record documented composition",
     evidence: ["Read both full skills"],
-    correctionGoal: "Record composition",
-    suggestedChange: "Create relationship",
+
     relationEvidence: [a, b].map((skill) => ({
       skillId: skill.identity.id,
       filePath: "SKILL.md",
@@ -285,7 +284,6 @@ it("consolidates redundant bidirectional symmetric edges in one atomic batch", a
                   relationType: "similar_to",
                   reason: "Consolidated bidirectional overlap.",
                   dedupeKey: "consolidate-ab",
-                  correctionGoal: "Consolidate symmetric context into A->B",
                 },
                 {
                   hasFinding: true,
@@ -296,8 +294,7 @@ it("consolidates redundant bidirectional symmetric edges in one atomic batch", a
                   dedupeKey: "delete-redundant-ba",
                   summary: "Delete redundant reverse edge",
                   evidence: ["Read both full skills"],
-                  correctionGoal: "Remove redundant symmetric reverse edge",
-                  suggestedChange: "Delete B->A",
+
                   relationEvidence: finding.relationEvidence,
                 },
               ],
@@ -372,8 +369,7 @@ it("reverses a misdirected asymmetric edge atomically via delete plus create", a
               dedupeKey: "delete-reversed-ba",
               summary: "Remove reversed depends_on",
               evidence: ["Read both full skills"],
-              correctionGoal: "Direction was reversed",
-              suggestedChange: "Delete B->A",
+
               relationEvidence: finding.relationEvidence,
             },
             {
@@ -385,7 +381,6 @@ it("reverses a misdirected asymmetric edge atomically via delete plus create", a
               relationType: "depends_on",
               reason: "A explicitly requires B.",
               dedupeKey: "create-directed-ab",
-              correctionGoal: "Record corrected prerequisite direction A->B",
             },
           ],
           relationReview: {

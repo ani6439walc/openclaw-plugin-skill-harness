@@ -5,7 +5,9 @@ import {
   createSupportPathFilter,
   isSupportFileSegment,
 } from "./support-files.js";
-import { findAvailableSkill, listAvailableSkills } from "./indexer.js";
+import { listAvailableSkills } from "./indexer.js";
+import { DEFAULT_SKILL_SEARCH } from "../config.js";
+import { matchAvailableSkillNamesWithTokens } from "./name-index.js";
 import { relatedSkillsBySkillName } from "./related.js";
 import type {
   LinkedSkillFiles,
@@ -87,24 +89,33 @@ function validateSupportPath(
 export async function readAvailableSkill(
   params: SkillReadParams,
 ): Promise<SkillReadResult> {
-  const skill = await findAvailableSkill(params);
+  const availableSkills = await listAvailableSkills({
+    ...params,
+    usageStats: {},
+  });
+  const skill = availableSkills.find(
+    ({ name }) => name.toLowerCase() === params.name.trim().toLowerCase(),
+  );
   if (!skill) {
-    const availableSkills = await listAvailableSkills(params);
+    const { candidates } = matchAvailableSkillNamesWithTokens({
+      skills: availableSkills,
+      input: params.name,
+      options: params.nameMatch ?? DEFAULT_SKILL_SEARCH.nameMatch,
+    });
     return {
       success: false,
       error: `Skill not found: ${params.name}`,
-      available_skills: availableSkills.map((available) => available.name),
+      hint: "Check the suggested names or use skill_search to find a visible skill.",
+      suggested_skills: candidates
+        .slice(0, 10)
+        .map(({ skillName }) => skillName),
     };
   }
 
   const skillDir = path.dirname(skill.location);
   const relatedSkills =
     (
-      await relatedSkillsBySkillName(
-        await listAvailableSkills(params),
-        params.api,
-        [skill.name],
-      )
+      await relatedSkillsBySkillName(availableSkills, params.api, [skill.name])
     ).get(skill.name.toLowerCase()) ?? [];
   if (params.filePath === undefined) {
     try {
@@ -114,6 +125,7 @@ export async function readAvailableSkill(
           "Skill file must be a regular file within the skill directory",
         );
       const usageStats = await readSkillUsageStats(params);
+      const linkedFiles = await listLinkedSkillFiles(skillDir);
       return {
         success: true,
         name: skill.name,
@@ -121,11 +133,10 @@ export async function readAvailableSkill(
         content: await fs.readFile(resolved, "utf-8"),
         path: skill.location,
         skill_dir: skillDir,
-        linked_files: await listLinkedSkillFiles(skillDir),
-        usage_hint: null,
+        ...(linkedFiles ? { linked_files: linkedFiles } : {}),
         usage_stats: skillUsageStatsForName(usageStats, skill.name),
         related_skills: relatedSkills,
-        source: skill.source,
+        ...(skill.source ? { source: skill.source } : {}),
         readiness_status: "available",
       };
     } catch (err) {
@@ -166,8 +177,6 @@ export async function readAvailableSkill(
       content: await fs.readFile(resolved, "utf-8"),
       file_type: path.extname(validation.normalizedFilePath),
       related_skills: relatedSkills,
-      path: skill.location,
-      source: skill.source,
     };
   } catch (err) {
     return {

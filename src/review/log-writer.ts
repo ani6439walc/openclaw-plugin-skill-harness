@@ -1,4 +1,4 @@
-import { logger } from "../../api.js";
+import { logger } from "../api.js";
 import {
   reviewLogPath,
   fileExists,
@@ -152,7 +152,7 @@ export class IntentReviewLogWriter {
             delete cursors[stale];
         }
         log.updatedAt = nowIso;
-        writeJsonAtomic(logPath, ReviewLogSchema.parse(log));
+        writeJsonAtomic(logPath, ReviewLogSchema.parse(log), { mode: 0o600 });
         return true;
       } catch (error) {
         const diagnostic = safeErrorClassification(error);

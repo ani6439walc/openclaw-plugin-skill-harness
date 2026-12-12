@@ -1,15 +1,12 @@
 import { formatErrorDiagnostic } from "../error-diagnostics.js";
-import { getOrCache } from "../singleton.js";
 import path from "node:path";
 import * as fs from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import type { RecentTurn } from "../types.js";
 import type { ReviewSnapshot, ReviewState } from "../review/types.js";
 import { parseInertYamlFrontmatter } from "../skills/frontmatter.js";
-import { logger } from "../../api.js";
+import { logger } from "../api.js";
 import {
-  agentSessionsPath,
-  packageRoot,
   sessionsDirPath,
   sessionsPath,
   fileExists,
@@ -20,13 +17,11 @@ import {
 import { sanitizePromptInput } from "../classification/conversation.js";
 
 export const SESSION_RETENTION_MS = 14 * 24 * 60 * 60 * 1000;
-const EMBEDDED_AGENT_SESSION_SUFFIXES = [
-  ".session.jsonl",
-  ".session.trajectory.jsonl",
-  ".session.trajectory-path.json",
-];
-const trackerCache = new Map<string, SessionTracker>();
+const MAX_COMPLETED_HISTORY = 16;
+const MAX_CACHED_SESSIONS = 256;
+export const SESSION_CHECKPOINT_WAIT_MS = 250;
 
+export type CheckpointResult = "persisted" | "lock-busy" | "failed";
 export interface SkillRecord {
   name: string;
   path: string;
@@ -73,19 +68,6 @@ export type InputSkillDiscovery = {
   durationMs: number;
 };
 
-export interface IntentProjectionTelemetry {
-  originalIntentCount?: number;
-  candidateIntentCount?: number;
-  durationMs?: number;
-  decision?: "projected" | "full-fallback";
-  originalCatalogCodePoints?: number;
-  candidateCatalogCodePoints?: number;
-  fallbackReason?: string;
-  supportReasons?: string[];
-  selectionReasons?: string[];
-  [key: string]: unknown;
-}
-
 export interface IntentState {
   input?: RecentTurn[];
   trigger?: string;
@@ -96,7 +78,6 @@ export interface IntentState {
     keywords?: string[];
   };
   intentMatchedSkills?: string[];
-  intentProjection?: IntentProjectionTelemetry;
   inputSkillDiscovery?: InputSkillDiscovery;
   [key: string]: unknown;
 }
@@ -212,6 +193,7 @@ function sanitizeReviewInput(value: string | undefined): string | undefined {
 
 const REVIEW_PARAM_MAX_CHARS = 500;
 
+// URL fields can carry access grants in any part of the value.
 const SAFE_REVIEW_PARAM_KEYS = new Set([
   "command",
   "cwd",
@@ -229,8 +211,6 @@ const SAFE_REVIEW_PARAM_KEYS = new Set([
   "show_stats",
   "skillName",
   "source",
-  "url",
-  "urls",
   "workdir",
 ]);
 
@@ -239,35 +219,53 @@ const JSON_REVIEW_PARAM_KEYS = new Set(["keywords"]);
 const SENSITIVE_REVIEW_PARAM_KEY_PATTERN =
   /api[_-]?key|authorization|body|content|cookie|credential|headers|password|prompt|secret|text|token/i;
 
+const SENSITIVE_REVIEW_PARAM_VALUE_PATTERNS = [
+  /[a-z][a-z0-9+.-]*:\/\/[^\s/?#@]+@/i,
+  /\bauthorization["']?\s*[:=]|\bbearer\s+\S/i,
+  /(?:\b|_)(?:api[-_]?key|(?:access[-_]?|refresh[-_]?|auth[-_]?)?token|password|passwd|secret|credential|client[-_]?secret)["']?\s*[:=]/i,
+  /--(?:api[-_]?key|(?:access[-_]?|refresh[-_]?|auth[-_]?)?token|password|passwd|secret|credential|client[-_]?secret)\s+\S/i,
+  /-----(?:BEGIN|END) [A-Z0-9 ]*PRIVATE KEY-----/i,
+  /\b(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-|AIza|AKIA|ASIA)[A-Za-z0-9_-]+/,
+  /\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/,
+];
+
+function hasSensitiveToolValue(value: string): boolean {
+  // Decode ASCII escapes for detection only, including embedded query keys.
+  const decoded = value.replace(/%([a-f0-9]{2})/gi, (_, hex: string) =>
+    String.fromCharCode(Number.parseInt(hex, 16)),
+  );
+  return SENSITIVE_REVIEW_PARAM_VALUE_PATTERNS.some(
+    (pattern) => pattern.test(value) || pattern.test(decoded),
+  );
+}
+
 function stringifyReviewParamValue(
   value: unknown,
   key?: string,
 ): string | undefined {
-  if (value === null || value === undefined) return;
-  if (["string", "number", "boolean"].includes(typeof value)) {
-    return truncate(String(value), REVIEW_PARAM_MAX_CHARS);
+  if (typeof value === "string") {
+    return hasSensitiveToolValue(value)
+      ? undefined
+      : truncate(value, REVIEW_PARAM_MAX_CHARS);
   }
-  if (Array.isArray(value)) {
-    if (key && JSON_REVIEW_PARAM_KEYS.has(key)) {
-      const strings = value.filter(
-        (item): item is string => typeof item === "string",
-      );
-      return truncate(JSON.stringify(strings), REVIEW_PARAM_MAX_CHARS);
-    }
-    return truncate(
-      value
-        .map((item) => stringifyReviewParamValue(item))
-        .filter((item): item is string => Boolean(item))
-        .join(", "),
-      REVIEW_PARAM_MAX_CHARS,
-    );
-  }
-  return;
+  if (typeof value === "number" || typeof value === "boolean")
+    return String(value);
+  if (!Array.isArray(value)) return;
+  const values = value
+    .map((item) => stringifyReviewParamValue(item))
+    .filter((item): item is string => Boolean(item));
+  return truncate(
+    key && JSON_REVIEW_PARAM_KEYS.has(key)
+      ? JSON.stringify(values)
+      : values.join(", "),
+    REVIEW_PARAM_MAX_CHARS,
+  );
 }
 
-function sanitizeToolParamsForReview(
+export function sanitizeToolParamsForReview(
   params: Record<string, unknown>,
 ): Record<string, string> | undefined {
+  if (!params || typeof params !== "object" || Array.isArray(params)) return;
   const sanitized: Record<string, string> = {};
   for (const [key, value] of Object.entries(params)) {
     if (SENSITIVE_REVIEW_PARAM_KEY_PATTERN.test(key)) continue;
@@ -305,6 +303,23 @@ function initializeSkillTurnCount(session: SessionData): void {
     const id = resolveTurnEventId(session.sessionId, turn);
     if (id && !seen.has(id) && recordSkillTurn(session, turn)) seen.add(id);
   }
+}
+
+function trimCompletedHistory(session: SessionData): void {
+  if (!session.history || session.history.length <= MAX_COMPLETED_HISTORY)
+    return;
+  const completed = session.history
+    .slice()
+    .reverse()
+    .filter((turn) => turn.timestamps?.end)
+    .sort((left, right) =>
+      (right.timestamps?.end ?? "").localeCompare(left.timestamps?.end ?? ""),
+    );
+  if (completed.length <= MAX_COMPLETED_HISTORY) return;
+  const keep = new Set(completed.slice(0, MAX_COMPLETED_HISTORY));
+  session.history = session.history.filter(
+    (turn) => !turn.timestamps?.end || keep.has(turn),
+  );
 }
 
 function observedReplyToCurrentInput(
@@ -432,6 +447,7 @@ function extractSkillViewInfo(toolResult: unknown): SkillRecord | undefined {
     if (!parsed || typeof parsed !== "object") return;
     const result = parsed as {
       review_inspection?: unknown;
+      file?: unknown;
       success?: unknown;
       name?: unknown;
       path?: unknown;
@@ -441,6 +457,7 @@ function extractSkillViewInfo(toolResult: unknown): SkillRecord | undefined {
     };
     if (
       result.review_inspection === true ||
+      result.file !== undefined ||
       result.success !== true ||
       typeof result.name !== "string" ||
       !result.name.trim()
@@ -540,10 +557,7 @@ function appendToolCalls(
     skillUsed?: SkillRecord;
   })[],
 ): boolean {
-  if (toolCalls.length === 0) {
-    current.toolCalls = [];
-    return false;
-  }
+  if (toolCalls.length === 0) return false;
 
   const existing = current.toolCalls ?? [];
   const seen = new Set(
@@ -556,7 +570,10 @@ function appendToolCalls(
       if (seen.has(call.toolCallId)) continue;
       seen.add(call.toolCallId);
     }
-    additions.push(call);
+    additions.push({
+      ...call,
+      params: sanitizeToolParamsForReview(call.params) ?? {},
+    });
     if (call.success === false || call.error !== undefined) continue;
     const skill =
       (call.success === true ? skillUsed : undefined) ??
@@ -564,7 +581,8 @@ function appendToolCalls(
     if (skill) loads.push(skill);
   }
   if (!additions.length) return false;
-  current.toolCalls = [...existing, ...additions];
+  existing.push(...additions);
+  current.toolCalls = existing;
   if (loads.length)
     current.skillsUsed = mergeUniqueSkills(current.skillsUsed, loads);
   return true;
@@ -590,9 +608,6 @@ function mergeSessionState(
       current.intent.result = data.intent.result;
     if (data.intent.intentMatchedSkills !== undefined) {
       current.intent.intentMatchedSkills = [...data.intent.intentMatchedSkills];
-    }
-    if (data.intent.intentProjection !== undefined) {
-      current.intent.intentProjection = data.intent.intentProjection;
     }
     if (data.intent.routingEvidence !== undefined) {
       current.intent.routingEvidence = data.intent.routingEvidence;
@@ -620,13 +635,78 @@ export class SessionTracker {
     this.pluginRoot = pluginRoot;
   }
 
+  private readonly stagedToolData = new Map<
+    string,
+    Map<string, Partial<SessionState>>
+  >();
+  private disposed = false;
+
   static create(pluginRoot: string): SessionTracker {
-    return getOrCache(
-      trackerCache,
-      pluginRoot,
-      (normalizedRoot) => new SessionTracker(normalizedRoot),
-      (tracker) => tracker.loadSessionsFromDisk(),
+    const tracker = new SessionTracker(path.resolve(pluginRoot));
+    tracker.loadSessionsFromDisk();
+    return tracker;
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    this.sessionData.clear();
+    this.stagedToolData.clear();
+  }
+
+  private cacheSession(session: SessionData): void {
+    if (this.disposed) return;
+    this.sessionData.delete(session.sessionId);
+    this.sessionData.set(session.sessionId, session);
+    if (this.sessionData.size <= MAX_CACHED_SESSIONS) return;
+    const entries = [...this.sessionData];
+    const inactive = entries.find(
+      ([id, value]) =>
+        !this.stagedToolData.has(id) &&
+        [value.current, ...(value.history ?? [])].every(
+          (turn) => !turn.turnKey || turn.timestamps?.end,
+        ),
     );
+    const candidate =
+      inactive ?? entries.find(([id]) => !this.stagedToolData.has(id));
+    if (candidate) this.sessionData.delete(candidate[0]);
+  }
+
+  private getCachedSession(sessionId: string): SessionData | undefined {
+    const session = this.sessionData.get(sessionId);
+    if (session) {
+      this.sessionData.delete(sessionId);
+      this.sessionData.set(sessionId, session);
+    }
+    return session;
+  }
+
+  private stageToolData(
+    sessionId: string,
+    turnKey: string,
+    data: Partial<SessionState>,
+  ): "applied" | "stale" {
+    const session = this.getCachedSession(sessionId);
+    const matches =
+      session &&
+      [session.current, ...(session.history ?? [])].filter(
+        (turn) => turn.turnKey === turnKey,
+      );
+    if (
+      this.disposed ||
+      (matches && (matches.length !== 1 || matches[0].timestamps?.end))
+    )
+      return "stale";
+    const staged =
+      this.stagedToolData.get(sessionId) ??
+      new Map<string, Partial<SessionState>>();
+    let turn = staged.get(turnKey);
+    if (!turn) {
+      turn = {};
+      staged.set(turnKey, turn);
+      this.stagedToolData.set(sessionId, staged);
+    }
+    mergeSessionState(turn, data);
+    return "applied";
   }
 
   private loadSessionsFromDisk(): void {
@@ -647,7 +727,9 @@ export class SessionTracker {
         if (fs.statSync(filePath).mtimeMs < cutoffMs) continue;
         const sessionData = readJsonFile<unknown>(filePath);
         if (!isCurrentSessionData(sessionData)) continue;
-        this.sessionData.set(sessionData.sessionId, sessionData);
+        initializeSkillTurnCount(sessionData);
+        trimCompletedHistory(sessionData);
+        this.cacheSession(sessionData);
       } catch (err) {
         logger.warn(formatErrorDiagnostic("failed to load session file", err));
       }
@@ -655,21 +737,33 @@ export class SessionTracker {
   }
 
   hasIntentData(sessionId: string): boolean {
-    const session = this.sessionData.get(sessionId);
+    const session = this.getCachedSession(sessionId);
     return !!session?.current?.intent?.result;
   }
 
+  private withStagedTools(sessionId: string, turn: SessionState): SessionState {
+    const staged =
+      turn.turnKey && this.stagedToolData.get(sessionId)?.get(turn.turnKey);
+    if (!staged) return turn;
+    const copy = { ...turn, toolCalls: turn.toolCalls?.slice() };
+    mergeSessionState(copy, staged);
+    return copy;
+  }
+
   getCurrentState(sessionId: string): SessionState | undefined {
-    return this.sessionData.get(sessionId)?.current;
+    const current = this.getCachedSession(sessionId)?.current;
+    return current && this.withStagedTools(sessionId, current);
   }
 
   getTurnState(sessionId: string, turnKey: string): SessionState | undefined {
-    const session = this.sessionData.get(sessionId);
+    const session = this.getCachedSession(sessionId);
     if (!session) return;
     const matches = [session.current, ...(session.history ?? [])].filter(
       (state) => state.turnKey === turnKey,
     );
-    return matches.length === 1 ? structuredClone(matches[0]) : undefined;
+    return matches.length === 1
+      ? structuredClone(this.withStagedTools(sessionId, matches[0]))
+      : undefined;
   }
 
   private async mutateSession<T>(params: {
@@ -685,20 +779,43 @@ export class SessionTracker {
     const locked = await withFileLock(
       filePath,
       async () => {
+        if (this.disposed) return;
         const persisted = fileExists(filePath)
           ? readJsonFile<unknown>(filePath)
-          : this.sessionData.get(params.sessionId);
-        const durable = isCurrentSessionData(persisted) ? persisted : undefined;
-        const draft = durable
-          ? structuredClone(durable)
+          : undefined;
+        const draft = isCurrentSessionData(persisted)
+          ? persisted
           : ({
               sessionId: params.sessionId,
               current: { intent: {} },
             } satisfies SessionData);
         initializeSkillTurnCount(draft);
+        const staged = this.stagedToolData.get(params.sessionId);
+        const appliedKeys = new Set<string>();
+        if (staged) {
+          for (const turn of [draft.current, ...(draft.history ?? [])]) {
+            const key = turn.turnKey;
+            const data = key && staged.get(key);
+            if (!key || !data) continue;
+            mergeSessionState(turn, data);
+            appliedKeys.add(key);
+          }
+        }
         const mutation = params.mutate(draft);
-        if (mutation.changed) writeJsonAtomic(filePath, draft);
-        this.sessionData.set(params.sessionId, draft);
+        if (mutation.changed || appliedKeys.size) {
+          trimCompletedHistory(draft);
+          for (const turn of [draft.current, ...(draft.history ?? [])]) {
+            for (const call of turn.toolCalls ?? []) {
+              call.params = sanitizeToolParamsForReview(call.params) ?? {};
+            }
+          }
+          writeJsonAtomic(filePath, draft, { mode: 0o600 });
+          if (staged) {
+            for (const key of appliedKeys) staged.delete(key);
+            if (!staged.size) this.stagedToolData.delete(params.sessionId);
+          }
+        }
+        this.cacheSession(draft);
         return mutation.result;
       },
       { maxWaitMs: params.maxWaitMs },
@@ -706,6 +823,28 @@ export class SessionTracker {
     return locked === undefined
       ? { acquired: false }
       : { acquired: true, result: locked };
+  }
+
+  async checkpointToolData(
+    sessionId: string,
+    maxWaitMs = 0,
+  ): Promise<CheckpointResult> {
+    if (this.disposed) return "failed";
+    if (!this.stagedToolData.has(sessionId)) return "persisted";
+    try {
+      const outcome = await this.mutateSession({
+        sessionId,
+        maxWaitMs,
+        mutate: () => ({ result: true, changed: false }),
+      });
+      if (!outcome.acquired) return "lock-busy";
+      return this.stagedToolData.has(sessionId) ? "failed" : "persisted";
+    } catch (error) {
+      logger.warn(
+        formatErrorDiagnostic("failed to checkpoint session tools", error),
+      );
+      return "failed";
+    }
   }
 
   /** A read-only replay hint for prompt ownership; preparation rechecks disk under lock. */
@@ -717,7 +856,7 @@ export class SessionTracker {
     const filename = `${sessionId}.json`;
     if (!sessionId || path.basename(filename) !== filename) return;
     const filePath = sessionsPath(filename, this.pluginRoot);
-    let session = this.sessionData.get(sessionId);
+    let session = this.getCachedSession(sessionId);
     if (!session && fileExists(filePath)) {
       try {
         const persisted = readJsonFile<unknown>(filePath);
@@ -837,10 +976,7 @@ export class SessionTracker {
               current.error ||
               current.toolCalls?.length
             ) {
-              session.history = [
-                ...(session.history ?? []),
-                structuredClone(current),
-              ];
+              (session.history ??= []).push(current);
             }
             const turnKey = requestedRunId || randomUUID();
             const sessionKey = params.sessionKey?.trim();
@@ -882,7 +1018,15 @@ export class SessionTracker {
     maxWaitMs?: number;
     assertActive?: () => void;
     currentTurnOnly?: boolean;
+    bufferToolCalls?: boolean;
   }): Promise<"applied" | "stale" | "retryable-failure"> {
+    if (params.bufferToolCalls) {
+      return this.stageToolData(
+        params.sessionId,
+        params.expectedTurnKey,
+        params.data,
+      );
+    }
     try {
       const outcome = await this.mutateSession({
         sessionId: params.sessionId,
@@ -956,8 +1100,7 @@ export class SessionTracker {
           }
           const fallbacks = params.stagedToolFallbacks;
           const addedToolCalls = Boolean(
-            fallbacks?.length &&
-            appendToolCalls(target, structuredClone(fallbacks)),
+            fallbacks?.length && appendToolCalls(target, fallbacks),
           );
           if (target.timestamps?.end) {
             let updated = addedToolCalls;
@@ -1009,7 +1152,7 @@ export class SessionTracker {
   }
 
   getAgentId(sessionId: string): string | undefined {
-    return this.sessionData.get(sessionId)?.agentId;
+    return this.getCachedSession(sessionId)?.agentId;
   }
 
   resolveCurrentSessionId(params: {
@@ -1038,7 +1181,7 @@ export class SessionTracker {
     }
 
     if (params.sessionId) {
-      const state = this.sessionData.get(params.sessionId)?.current;
+      const state = this.getCachedSession(params.sessionId)?.current;
       if (
         this.hasIntentData(params.sessionId) ||
         state?.input ||
@@ -1053,7 +1196,7 @@ export class SessionTracker {
     sessionId: string,
     turnKey: string,
   ): ReviewSnapshot | undefined {
-    const session = this.sessionData.get(sessionId);
+    const session = this.getCachedSession(sessionId);
     if (!session) return;
     initializeSkillTurnCount(session);
     const ordered = [...(session.history ?? []), session.current];
@@ -1087,9 +1230,10 @@ export class SessionTracker {
   }
 
   cleanup(sessionId: string, options: { deleteFile: boolean }): void {
-    if (!options.deleteFile) return;
-
+    if (!options.deleteFile && this.stagedToolData.has(sessionId)) return;
     this.sessionData.delete(sessionId);
+    this.stagedToolData.delete(sessionId);
+    if (!options.deleteFile) return;
 
     const filename = `${sessionId}.json`;
     if (path.basename(filename) !== filename) {
@@ -1122,10 +1266,11 @@ export class SessionTracker {
           }
 
           const filePath = path.join(sessionsDir, entry.name);
+          const sessionId = entry.name.slice(0, -".json".length);
+          if (this.stagedToolData.has(sessionId)) continue;
           try {
             if (fs.statSync(filePath).mtimeMs >= cutoffMs) continue;
 
-            const sessionId = entry.name.slice(0, -".json".length);
             this.sessionData.delete(sessionId);
             fs.rmSync(filePath, { force: true });
             deletedCount += 1;
@@ -1145,64 +1290,6 @@ export class SessionTracker {
       }
     }
 
-    return deletedCount + this.cleanupExpiredEmbeddedAgentSessions(cutoffMs);
-  }
-
-  private cleanupExpiredEmbeddedAgentSessions(cutoffMs: number): number {
-    const agentsDir = path.join(this.pluginRoot, "agents");
-    if (!fileExists(agentsDir)) return 0;
-
-    let deletedCount = 0;
-    try {
-      for (const agent of fs.readdirSync(agentsDir, { withFileTypes: true })) {
-        if (!agent.isDirectory()) continue;
-
-        const sessionsDir = agentSessionsPath(this.pluginRoot, agent.name);
-        if (!fileExists(sessionsDir)) continue;
-
-        try {
-          for (const entry of fs.readdirSync(sessionsDir, {
-            withFileTypes: true,
-          })) {
-            if (
-              !entry.isFile() ||
-              !EMBEDDED_AGENT_SESSION_SUFFIXES.some((suffix) =>
-                entry.name.endsWith(suffix),
-              )
-            ) {
-              continue;
-            }
-
-            const filePath = path.join(sessionsDir, entry.name);
-            try {
-              if (fs.statSync(filePath).mtimeMs >= cutoffMs) continue;
-
-              fs.rmSync(filePath, { force: true });
-              deletedCount += 1;
-            } catch (err) {
-              logger.warn(
-                formatErrorDiagnostic(
-                  "failed to delete expired embedded agent session file",
-                  err,
-                ),
-              );
-            }
-          }
-        } catch (err) {
-          logger.warn(
-            formatErrorDiagnostic(
-              "failed to scan embedded agent session files",
-              err,
-            ),
-          );
-        }
-      }
-    } catch (err) {
-      logger.warn(
-        formatErrorDiagnostic("failed to scan embedded agent directories", err),
-      );
-    }
-
     return deletedCount;
   }
 }
@@ -1215,5 +1302,3 @@ const legacyMutationsArePrivate: [LegacyPublicMutation] extends [never]
   ? true
   : false = true;
 void legacyMutationsArePrivate;
-
-export const defaultTracker = SessionTracker.create(packageRoot);

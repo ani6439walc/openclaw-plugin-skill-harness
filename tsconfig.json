@@ -9,11 +9,16 @@
     "forceConsistentCasingInFileNames": true,
     "resolveJsonModule": true,
     "declaration": true,
-    "declarationMap": true,
-    "sourceMap": true,
+    "declarationMap": false,
+    "sourceMap": false,
     "outDir": "./dist",
-    "rootDir": "."
+    "rootDir": "./src"
   },
-  "include": ["api.ts", "index.ts", "src/**/*.ts"],
-  "exclude": ["./**/*.test.ts", "./dist/**", "./node_modules/**"]
+  "include": ["src/**/*.ts"],
+  "exclude": [
+    "./**/*.test.ts",
+    "./**/*.test-helper.ts",
+    "./dist/**",
+    "./node_modules/**"
+  ]
 }

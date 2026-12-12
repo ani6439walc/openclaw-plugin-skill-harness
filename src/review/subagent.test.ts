@@ -3,7 +3,7 @@ import {
   resetApiLogger,
   setApiLogger,
   type OpenClawPluginApi,
-} from "../../api.js";
+} from "../api.js";
 import { resolveConfig } from "../config.js";
 import { runReviewSubagent } from "./subagent.js";
 import type { RelationReviewContext } from "./relations.js";
