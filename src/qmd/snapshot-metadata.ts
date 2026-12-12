@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { stat } from "node:fs/promises";
+import { realpath, stat } from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
 import { readJsonFile, writeJsonAtomic } from "../file-utils.js";
@@ -11,10 +11,11 @@ export type SnapshotSkill = Pick<
   "name" | "description" | "location"
 > & {
   realLocation: string;
+  realDirectory: string;
 };
 
 const metadataSchema = z.object({
-  version: z.literal(1),
+  version: z.literal(2),
   signature: z.string().regex(/^[a-f0-9]{64}$/),
   ready: z.boolean(),
   connection: z.string().regex(/^[a-f0-9]{64}$/),
@@ -26,6 +27,7 @@ const metadataSchema = z.object({
         description: z.string(),
         location: z.string(),
         realLocation: z.string(),
+        realDirectory: z.string(),
       }),
     ),
   ),
@@ -50,7 +52,7 @@ export function writeSnapshotMetadata(
 ): void {
   writeJsonAtomic(
     path.join(root, METADATA_FILE),
-    { version: 1, ...metadata },
+    { version: 2, ...metadata },
     { mode: 0o600 },
   );
 }
@@ -60,14 +62,16 @@ export async function resolveSnapshotSkills(
 ): Promise<SnapshotSkill[]> {
   const resolved = await Promise.all(
     skills.map(async ({ name, location, description }) => {
-      const realLocation = await resolveConfinedFile(
-        path.dirname(location),
-        location,
-      );
+      const directory = path.dirname(location);
+      const [realDirectory, realLocation] = await Promise.all([
+        realpath(directory).catch(() => path.resolve(directory)),
+        resolveConfinedFile(directory, location),
+      ]);
       return {
         name,
         location,
         description,
+        realDirectory,
         realLocation: realLocation ?? path.resolve(location),
       };
     }),
@@ -75,21 +79,31 @@ export async function resolveSnapshotSkills(
   return resolved;
 }
 
-export function mergeSnapshotSkills(
-  groups: Iterable<readonly SnapshotSkill[]>,
+// Ordinary names remain readable. The reserved prefix separates encoded names
+// from literal names, including hex strings that happen to resemble a digest.
+export function snapshotSkillSegment(name: string): string {
+  if (/^[a-z0-9_-]{1,180}$/u.test(name)) return name;
+  return "~" + createHash("sha256").update(JSON.stringify(name)).digest("hex");
+}
+
+export function catalogSignature(skills: readonly SnapshotSkill[]): string {
+  const entries = skills.map((skill) => ({
+    segment: snapshotSkillSegment(skill.name),
+    name: skill.name,
+    directory: skill.realDirectory,
+    location: skill.realLocation,
+  }));
+  entries.sort((a, b) => a.segment.localeCompare(b.segment));
+  return createHash("sha256").update(JSON.stringify(entries)).digest("hex");
+}
+
+export function skillsForCatalog(
+  agents: ReadonlyMap<string, readonly SnapshotSkill[]>,
+  signature: string,
 ): SnapshotSkill[] | undefined {
-  const winners = new Map<string, SnapshotSkill>();
-  for (const skills of groups) {
-    for (const skill of skills) {
-      const key = skill.name.toLowerCase();
-      const winner = winners.get(key);
-      if (winner && winner.realLocation !== skill.realLocation) return;
-      if (!winner) winners.set(key, skill);
-    }
-  }
-  return [...winners.values()].sort((left, right) =>
-    left.name.localeCompare(right.name),
-  );
+  const catalogs = [...agents.values()];
+  if (catalogs.some((skills) => catalogSignature(skills) !== signature)) return;
+  return [...(catalogs[0] ?? [])].sort((a, b) => a.name.localeCompare(b.name));
 }
 
 async function identity(
@@ -107,12 +121,12 @@ export async function snapshotSignature(
 ): Promise<string> {
   const entries = await Promise.all(
     skills.map(async (skill) => {
-      const root = path.dirname(skill.location);
+      const root = skill.realDirectory;
       const references = await listConfinedFiles(
         root,
         path.join(root, "references"),
       );
-      const main = await identity(root, skill.location);
+      const main = await identity(root, skill.realLocation);
       if (main[0] && main[0] !== skill.realLocation) {
         throw new Error("Skill file identity changed during indexing");
       }

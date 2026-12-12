@@ -25,7 +25,9 @@ import {
 import { weightedReciprocalRankFusion } from "./rrf.js";
 import { createSkillIndexGc } from "./skill-index-gc.js";
 import {
-  mergeSnapshotSkills,
+  catalogSignature,
+  skillsForCatalog,
+  snapshotSkillSegment,
   readSnapshotMetadata,
   resolveSnapshotSkills,
   snapshotSignature,
@@ -165,6 +167,7 @@ export interface SkillQmdIndex {
     query: string;
     limit: number;
     includeEvidence?: boolean;
+    visibleSkills?: readonly AvailableSkill[];
     expansionContext?: string;
   }): Promise<SkillQmdSearchHit[] | undefined>;
   getStatus(agentId: string): SkillQmdIndexStatus;
@@ -182,108 +185,39 @@ const COLLECTION_DIR_BY_NAME: Record<string, string> = {
   [REFS_COLLECTION]: "references",
 };
 
-function decodeSkillSegment(encodedSkill: string): string {
-  try {
-    return decodeURIComponent(encodedSkill);
-  } catch {
-    return encodedSkill;
-  }
-}
-
-function identityFromCollectionRelativePath(params: {
-  collection: string;
-  relativeWithinCollection: string;
-}): { skillName?: string; relativePath?: string } {
-  const parts = params.relativeWithinCollection.split("/").filter(Boolean);
-  if (parts.length < 1) return {};
-  const [encodedSkill, ...rest] = parts;
-  if (!encodedSkill) return {};
-  const skillName = decodeSkillSegment(encodedSkill);
-  const remainder = rest.join("/");
-  if (remainder) {
-    return {
-      skillName,
-      relativePath:
-        params.collection === REFS_COLLECTION
-          ? `references/${remainder}`
-          : remainder,
-    };
-  }
-  if (params.collection === META_COLLECTION) {
-    return { skillName, relativePath: "meta.md" };
-  }
-  if (params.collection === BODY_COLLECTION) {
-    return { skillName, relativePath: "SKILL.md" };
-  }
-  return { skillName, relativePath: "references/unknown" };
-}
-
-function identityFromQmdVirtualPath(params: {
-  filepath: string;
-  collection: string;
-}): { skillName?: string; relativePath?: string } {
-  const match = /^qmd:\/\/([^/]+)\/(.*)$/.exec(params.filepath);
-  if (!match) return {};
-  const virtualCollection = match[1] ?? "";
-  const relativeWithinCollection = match[2] ?? "";
-  if (!COLLECTION_DIR_BY_NAME[virtualCollection]) return {};
-  // Prefer the virtual collection from the QMD hit; fall back to the search filter.
-  return identityFromCollectionRelativePath({
-    collection: virtualCollection || params.collection,
-    relativeWithinCollection,
-  });
-}
-
 export function skillIdentityFromDocsPath(params: {
   docsRoot: string;
   filepath: string;
   collection: string;
-}): { skillName?: string; relativePath?: string } {
-  const fromVirtual = identityFromQmdVirtualPath(params);
-  if (fromVirtual.skillName) return fromVirtual;
-
-  // QMD hybrid hits often expose collection-relative displayPath values like
-  // "openclaw/meta.md" alongside qmd:// virtual filepath values.
-  if (
-    !params.filepath.includes("://") &&
-    !path.isAbsolute(params.filepath) &&
-    !params.filepath.startsWith("meta/") &&
-    !params.filepath.startsWith("body/") &&
-    !params.filepath.startsWith("references/")
-  ) {
-    const fromDisplay = identityFromCollectionRelativePath({
-      collection: params.collection,
-      relativeWithinCollection: params.filepath.split(path.sep).join("/"),
-    });
-    if (fromDisplay.skillName) return fromDisplay;
+}): { skillSegment?: string; relativePath?: string } {
+  const { collection, filepath } = params;
+  const directory = COLLECTION_DIR_BY_NAME[collection];
+  if (!directory) return {};
+  let relative = filepath;
+  if (filepath.startsWith("qmd://")) {
+    const prefix = `qmd://${collection}/`;
+    if (!filepath.startsWith(prefix)) return {};
+    relative = filepath.slice(prefix.length);
+  } else if (path.isAbsolute(filepath)) {
+    relative = path.relative(path.join(params.docsRoot, directory), filepath);
   }
-
-  const relative = path
-    .relative(params.docsRoot, params.filepath)
-    .split(path.sep)
-    .join("/");
+  const [skillSegment, ...parts] = relative.split(
+    path.sep === "/" ? "/" : /[\\/]/u,
+  );
   if (
-    !relative ||
-    relative === "." ||
-    relative.startsWith("..") ||
-    path.isAbsolute(relative)
-  ) {
+    !skillSegment ||
+    !parts.length ||
+    [skillSegment, ...parts].some(
+      (part) => !part || part === "." || part === "..",
+    )
+  )
     return {};
+  const file = parts.join("/");
+  if (collection === REFS_COLLECTION) {
+    return { skillSegment, relativePath: `references/${file}` };
   }
-  const parts = relative.split("/").filter(Boolean);
-  if (parts.length < 2) return {};
-  const [collectionDir, encodedSkill, ...rest] = parts;
-  if (
-    collectionDir !== "meta" &&
-    collectionDir !== "body" &&
-    collectionDir !== "references"
-  ) {
-    return {};
-  }
-  return identityFromCollectionRelativePath({
-    collection: params.collection,
-    relativeWithinCollection: [encodedSkill, ...rest].join("/"),
-  });
+  const expected = collection === META_COLLECTION ? "meta.md" : "SKILL.md";
+  return file === expected ? { skillSegment, relativePath: file } : {};
 }
 
 export function safePathSegment(value: string): string {
@@ -390,7 +324,7 @@ async function removeStaleSnapshotDocuments(
 
 export async function writeSkillSnapshot(params: {
   docsRoot: string;
-  skills: readonly AvailableSkill[];
+  skills: readonly (AvailableSkill | SnapshotSkill)[];
 }): Promise<
   Record<string, { path: string; pattern: string; ignore?: string[] }>
 > {
@@ -403,10 +337,17 @@ export async function writeSkillSnapshot(params: {
     fs.mkdir(referencesRoot, { recursive: true }),
   ]);
 
+  const segments = params.skills.map(({ name }) => snapshotSkillSegment(name));
+  if (new Set(segments).size !== segments.length) {
+    throw new Error("Duplicate QMD snapshot path");
+  }
   const expected = new Set<string>();
-  for (const skill of params.skills) {
-    const skillSegment = safePathSegment(skill.name);
-    const skillDir = path.dirname(skill.location);
+  for (const [i, skill] of params.skills.entries()) {
+    const skillSegment = segments[i];
+    const skillDir =
+      "realDirectory" in skill
+        ? skill.realDirectory
+        : path.dirname(skill.location);
     const metaPath = path.join(metaRoot, skillSegment, "meta.md");
     const bodyPath = path.join(bodyRoot, skillSegment, "SKILL.md");
     expected.add(`meta/${skillSegment}/meta.md`);
@@ -418,7 +359,9 @@ export async function writeSkillSnapshot(params: {
 
     let bodyContent = "";
     try {
-      const bodySource = await resolveConfinedFile(skillDir, skill.location);
+      const location =
+        "realLocation" in skill ? skill.realLocation : skill.location;
+      const bodySource = await resolveConfinedFile(skillDir, location);
       if ("realLocation" in skill && bodySource !== skill.realLocation) {
         throw Object.assign(new Error("QMD skill source changed"), {
           code: "SOURCE_CHANGED",
@@ -473,28 +416,10 @@ export async function writeSkillSnapshot(params: {
   return skillSnapshotCollections(params.docsRoot);
 }
 
-function parseFrontmatterIdentity(raw: string | undefined): {
-  skillName?: string;
-  relativePath?: string;
-  snippet?: string;
-} {
-  if (!raw) return {};
-  try {
-    const parsed = parseInertYamlFrontmatter(raw);
-    return {
-      skillName:
-        typeof parsed.data.skill === "string"
-          ? parsed.data.skill.trim()
-          : undefined,
-      relativePath:
-        typeof parsed.data.path === "string"
-          ? parsed.data.path.trim()
-          : undefined,
-      snippet: parsed.content.trim().slice(0, 240) || undefined,
-    };
-  } catch {
-    return {};
-  }
+function searchSnippet(raw: string | undefined): string | undefined {
+  return raw
+    ? stripMarkdownFrontmatter(raw).slice(0, 240) || undefined
+    : undefined;
 }
 
 function hitId(
@@ -525,51 +450,32 @@ function parseStoreHits(params: {
     body?: string;
     filepath?: string;
     file?: string;
-    displayPath?: string;
     score: number;
     explain?: unknown;
   }[];
   collection: string;
-  docsRoot?: string;
-  namesBySegment: ReadonlyMap<string, string | undefined>;
+  docsRoot: string;
+  namesBySegment: ReadonlyMap<string, string>;
 }): SearchHit[] {
   const hits: SearchHit[] = [];
   for (const result of params.results) {
     if (!Number.isFinite(result.score)) continue;
-    const fromBody = parseFrontmatterIdentity(result.body);
-    let skillName: string | undefined;
-    let relativePath: string | undefined;
-    let recognizedPath = false;
-    const pathCandidates = [
-      result.filepath,
-      result.file,
-      result.displayPath,
-    ].filter((value): value is string => Boolean(value));
-    if (params.docsRoot) {
-      for (const filepath of pathCandidates) {
-        const fromPath = skillIdentityFromDocsPath({
-          docsRoot: params.docsRoot,
-          filepath,
-          collection: params.collection,
-        });
-        if (!fromPath.skillName) continue;
-        recognizedPath = true;
-        skillName = params.namesBySegment.get(fromPath.skillName.toLowerCase());
-        relativePath = fromPath.relativePath;
-        break;
-      }
-    }
-    if (!recognizedPath) {
-      skillName = fromBody.skillName;
-      relativePath = fromBody.relativePath;
-    }
-    if (!skillName) continue;
+    const filepath = result.filepath || result.file;
+    if (!filepath) continue;
+    const { skillSegment, relativePath } = skillIdentityFromDocsPath({
+      docsRoot: params.docsRoot,
+      filepath,
+      collection: params.collection,
+    });
+    const skillName = skillSegment && params.namesBySegment.get(skillSegment);
+    if (!skillName || !relativePath) continue;
+    const snippet = searchSnippet(result.body);
     hits.push({
       skillName,
       collection: params.collection,
-      path: relativePath ?? "unknown",
+      path: relativePath,
       score: result.score,
-      ...(fromBody.snippet ? { snippet: fromBody.snippet } : {}),
+      ...(snippet ? { snippet } : {}),
       ...(result.explain === undefined ? {} : { explain: result.explain }),
     });
   }
@@ -589,14 +495,14 @@ export interface SkillQmdScheduleInput {
 export function skillIndexFingerprint(params: {
   embeddingModel: string;
   embeddingDimension: number;
-  group?: number;
+  catalog: string;
 }): string {
   return hash(
     JSON.stringify({
-      format: "shared-v1",
+      format: "visibility-v2",
       embeddingModel: normalizeEmbeddingModel(params.embeddingModel),
       embeddingDimension: params.embeddingDimension,
-      group: params.group ?? 0,
+      catalog: params.catalog,
     }),
   );
 }
@@ -611,6 +517,7 @@ type AgentIndexState = {
 
 type SharedIndexState = {
   fingerprint: string;
+  catalog?: string;
   root: string;
   docsRoot: string;
   databasePath: string;
@@ -748,16 +655,17 @@ export function createSkillQmdIndex(params: {
     agentId: string,
     fingerprint: string,
     names: Set<string>,
-  ): Promise<void> {
+    isCurrent: () => boolean,
+  ): Promise<boolean> {
     const target = mappingPath(agentId);
     const written = await gc.withCatalog(
       async () => {
         await fs.mkdir(mappingsRoot, { recursive: true });
         if (!(await fs.lstat(mappingsRoot)).isDirectory())
           throw new Error("Unsafe QMD mapping directory");
-        if (closed) return true;
+        if (closed || !isCurrent()) return false;
         writeJsonAtomic(target, {
-          schemaVersion: 1,
+          schemaVersion: 2,
           fingerprint,
           allowedSkillNames: [...names].sort(),
         });
@@ -767,10 +675,11 @@ export function createSkillQmdIndex(params: {
       1_000,
       "mapping-publish",
     );
-    if (!written)
+    if (written === undefined)
       throw Object.assign(new Error("qmd skill catalog is busy"), {
         code: CATALOG_BUSY,
       });
+    return written;
   }
 
   async function loadExistingIndexCatalog(): Promise<void> {
@@ -844,7 +753,7 @@ export function createSkillQmdIndex(params: {
           allowedSkillNames?: unknown;
         };
         if (
-          parsed.schemaVersion !== 1 ||
+          parsed.schemaVersion !== 2 ||
           typeof parsed.fingerprint !== "string" ||
           !/^[a-f0-9]{64}$/u.test(parsed.fingerprint)
         )
@@ -894,7 +803,7 @@ export function createSkillQmdIndex(params: {
       if (!value || typeof value !== "object") return;
       const parsed = value as Record<string, unknown>;
       if (
-        parsed.schemaVersion !== 1 ||
+        parsed.schemaVersion !== 2 ||
         typeof parsed.fingerprint !== "string" ||
         !/^[a-f0-9]{64}$/u.test(parsed.fingerprint) ||
         !Array.isArray(parsed.allowedSkillNames) ||
@@ -1228,7 +1137,7 @@ export function createSkillQmdIndex(params: {
           fingerprint?: unknown;
         }>(mappingPath(agentId));
         return (
-          mapping.schemaVersion !== 1 ||
+          mapping.schemaVersion !== 2 ||
           mapping.fingerprint === state.fingerprint
         );
       } catch (error) {
@@ -1312,12 +1221,16 @@ export function createSkillQmdIndex(params: {
         [...names].every((name) => agent.allowedSkillNames.has(name))
       )
         continue;
-      await writeAgentMapping(agentId, state.fingerprint, names);
-      if (
-        agent.requestedSkills !== skills ||
-        agent.expectedFingerprint !== state.fingerprint
-      )
-        continue;
+      const isCurrent = () =>
+        agent.requestedSkills === skills &&
+        agent.expectedFingerprint === state.fingerprint;
+      const written = await writeAgentMapping(
+        agentId,
+        state.fingerprint,
+        names,
+        isCurrent,
+      );
+      if (!written || !isCurrent()) continue;
       agent.fingerprint = state.fingerprint;
       agent.allowedSkillNames = names;
       const legacySegment = safePathSegment(agentId);
@@ -1359,13 +1272,10 @@ export function createSkillQmdIndex(params: {
           const metadata = readSnapshotMetadata(state.root);
           readPublishedMembers(state, metadata);
           const snapshotAgents = mergedAgents(state);
-          const skills = mergeSnapshotSkills(snapshotAgents.values());
-          const published = mergeSnapshotSkills(state.publishedSkills.values());
-          if (
-            !skills ||
-            !published ||
-            !mergeSnapshotSkills([published, skills])
-          ) {
+          if (!snapshotAgents.size) return true;
+          const skills =
+            state.catalog && skillsForCatalog(snapshotAgents, state.catalog);
+          if (!skills) {
             throw new Error("QMD index membership changed during scheduling");
           }
           const signature = await snapshotSignature(skills);
@@ -1499,7 +1409,7 @@ export function createSkillQmdIndex(params: {
     // A new mapping needs a durable source claim even when it covers only
     // existing documents. Publish membership under the build lock.
     if (!sameMembers(state.publishedSkills, members)) return false;
-    const skills = mergeSnapshotSkills(members.values());
+    const skills = state.catalog && skillsForCatalog(members, state.catalog);
     if (!skills || state.refreshSignature !== (await snapshotSignature(skills)))
       return false;
     state.refreshedConnection = connection.signature;
@@ -1529,46 +1439,23 @@ export function createSkillQmdIndex(params: {
     return refreshing;
   }
 
-  function selectGroup(
-    qmd: ResolvedQmdConfig,
-    skills: readonly SnapshotSkill[],
-  ): SharedIndexState {
-    for (let group = 0; ; group++) {
-      const fingerprint = skillIndexFingerprint({
-        embeddingModel: qmd.embedding.model,
-        embeddingDimension: qmd.embedding.dimension ?? 1536,
-        group,
-      });
-      const state = indexState(fingerprint);
-      if (state.rejectedCatalog) continue;
-      try {
-        const metadata = readSnapshotMetadata(state.root);
-        if (!state.refreshing) readPublishedMembers(state, metadata);
-      } catch {
-        state.rejectedCatalog = true;
-        continue;
-      }
-      if (
-        mergeSnapshotSkills([
-          ...state.publishedSkills.values(),
-          ...state.skillsByAgent.values(),
-          skills,
-        ])
-      )
-        return state;
-    }
-  }
-
   function scheduleLocked(agentId: string, input: SkillQmdScheduleInput): void {
     const agent = agentState(agentId);
     const scheduling = runBackgroundTask(async () => {
       const requestedSkills = await resolveSnapshotSkills(input.skills);
-      if (!mergeSnapshotSkills([requestedSkills])) return;
+      const catalog = catalogSignature(requestedSkills);
       const selected = schedulingWork.then(async () => {
         await initialization;
         if (closed || agent.scheduling !== scheduling) return;
         const { qmd } = config();
-        const state = selectGroup(qmd, requestedSkills);
+        const state = indexState(
+          skillIndexFingerprint({
+            embeddingModel: qmd.embedding.model,
+            embeddingDimension: qmd.embedding.dimension ?? 1536,
+            catalog,
+          }),
+        );
+        state.catalog = catalog;
         const previous =
           agent.expectedFingerprint && indexes.get(agent.expectedFingerprint);
         if (previous && previous !== state) {
@@ -1608,12 +1495,30 @@ export function createSkillQmdIndex(params: {
       if (closed || params.readOnly) return;
       scheduleLocked(normalizeAgentId(agentId), input);
     },
-    async search({ agentId, query, limit, includeEvidence, expansionContext }) {
+    async search({
+      agentId,
+      query,
+      limit,
+      includeEvidence,
+      visibleSkills,
+      expansionContext,
+    }) {
       await initialization;
       if (closed) return;
       const normalizedAgentId = normalizeAgentId(agentId);
       let lease: Awaited<ReturnType<typeof acquireStore>>;
       try {
+        // A published mapping can lag behind a newly changed local catalog.
+        const { qmd, skills } = config();
+        const expected =
+          visibleSkills &&
+          skillIndexFingerprint({
+            embeddingModel: qmd.embedding.model,
+            embeddingDimension: qmd.embedding.dimension ?? 1536,
+            catalog: catalogSignature(
+              await resolveSnapshotSkills(visibleSkills),
+            ),
+          });
         const discovery = params.readOnly
           ? await acquireDiscovery(normalizedAgentId)
           : undefined;
@@ -1623,33 +1528,25 @@ export function createSkillQmdIndex(params: {
           : agent?.fingerprint
             ? indexes.get(agent.fingerprint)
             : undefined;
-        if (!state) return;
+        lease = discovery?.lease;
+        if (!state || (expected && state.fingerprint !== expected)) return;
         const allowedSkillNames =
           discovery?.names ?? new Set(agent?.allowedSkillNames);
-        lease = discovery?.lease ?? (await acquireStore(state));
+        lease ??= await acquireStore(state);
         if (!lease) return;
         const activeStore = lease.store;
 
-        const { skills } = config();
         const collectionWeights = skills?.search?.collectionWeights ?? {
           meta: 3,
           body: 2,
           references: 1,
         };
-        const visibleNames = new Map(
-          [...allowedSkillNames].map((name) => [name.toLowerCase(), name]),
+        const namesBySegment = new Map(
+          [...allowedSkillNames].map((name) => [
+            snapshotSkillSegment(name),
+            name,
+          ]),
         );
-        const namesBySegment = new Map<string, string | undefined>();
-        for (const name of allowedSkillNames) {
-          const segment = decodeSkillSegment(
-            safePathSegment(name),
-          ).toLowerCase();
-          // Ambiguous segments must not attribute another skill's content.
-          namesBySegment.set(
-            segment,
-            namesBySegment.has(segment) ? undefined : name,
-          );
-        }
         const candidateLimit = Math.max(limit, DEFAULT_CANDIDATE_LIMIT);
         const collections = [
           { name: META_COLLECTION, weight: collectionWeights.meta },
@@ -1674,7 +1571,6 @@ export function createSkillQmdIndex(params: {
               results: results as Array<{
                 filepath?: string;
                 file?: string;
-                displayPath?: string;
                 body?: string;
                 score: number;
                 explain?: unknown;
@@ -1682,12 +1578,10 @@ export function createSkillQmdIndex(params: {
               collection: collection.name,
               docsRoot: state.docsRoot,
               namesBySegment,
-            })
-              .filter((hit) => visibleNames.has(hit.skillName.toLowerCase()))
-              .sort((left, right) => {
-                if (right.score !== left.score) return right.score - left.score;
-                return hitId(left).localeCompare(hitId(right));
-              });
+            }).sort((left, right) => {
+              if (right.score !== left.score) return right.score - left.score;
+              return hitId(left).localeCompare(hitId(right));
+            });
             return { collection, ranked };
           }),
         );

@@ -1,5 +1,6 @@
 import { packageRoot } from "../file-utils.js";
 import { SessionTracker } from "../session/index.js";
+import { SESSION_CHECKPOINT_WAIT_MS } from "../session/tracker.js";
 import { StatsAggregator } from "../stats/index.js";
 import type {
   HookDeps,
@@ -69,8 +70,13 @@ export function createHookHandlers(deps: HookDeps) {
     for (const [runId, pending] of pendingNativeRuns) {
       if (pending.sessionId === ctx.sessionId) pendingNativeRuns.delete(runId);
     }
-    await tracker.checkpointToolData?.(ctx.sessionId);
-    tracker.cleanup(ctx.sessionId, { deleteFile: false });
+    const checkpoint = await tracker.checkpointToolData(
+      ctx.sessionId,
+      SESSION_CHECKPOINT_WAIT_MS,
+    );
+    if (checkpoint === "persisted") {
+      tracker.cleanup(ctx.sessionId, { deleteFile: false });
+    }
     tracker.cleanupExpired();
   }
 

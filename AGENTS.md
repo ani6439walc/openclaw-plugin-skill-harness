@@ -74,7 +74,7 @@ The managed skill index lives under `dataRoot/qmd/skills/`. `review.enabled` con
 
 `stats.json` v8 retains per-skill usage, recommendation and adoption totals, last use time, seven UTC date buckets and 90 days of deduplication receipts. Derive adoption rate, lifecycle and review flags on read. Read v7 totals, `daily.*.skills` and `processedEvents` in place. The first accepted write migrates them under a file lock. Warn and preserve unsupported or damaged files. Cache parsed usage reads by filesystem mtime and size.
 
-Session, statistics and Review JSON use atomic writes in mode `0600`. Tool parameters are allowlisted and truncated to 500 characters per value before staging and again at the persistence boundary. Tool and load observations accumulate in memory until a checkpoint or settlement. The tracker keeps 16 completed history turns, protects pending work during cache eviction, and releases cached session state on session end and disposal.
+Session, statistics and Review JSON use atomic writes in mode `0600`. Tool parameters are allowlisted. Omit values with credential patterns before truncating to 500 characters, both before staging and at the persistence boundary. Tool and load observations accumulate in memory until a checkpoint or settlement. Session closure checkpoints with a 250 ms lock budget and keeps unflushed evidence available for the next checkpoint. The tracker keeps 16 completed history turns and protects pending evidence during cache eviction.
 
 Prompt injection follows a compact attribute layout to minimize prompt tokens:
 
@@ -119,7 +119,7 @@ Track QMD connection configuration separately from index fingerprints. Drain act
 
 Count adoption only from successful complete `skill_view` responses or successful `read`/`exec` outputs with parseable frontmatter and a nonempty skill name. Exclude explicit errors, `success: false`, empty/unrecognizable output, and path-only inference; preserve same-turn deduplication at both hooks and session merge boundaries. Do not recalculate existing statistics; historical adoption can include old false positives.
 
-Agents share a QMD superset when their winners agree on real paths for each normalized skill name. Conflicting winners use separate index groups. Agent mappings enforce visible names. The private snapshot metadata records source identities and a published signature from the skill and reference paths, sizes and mtimes. Reuse it across restarts and skip rewriting unchanged snapshots. QMD skill snapshots must not generate document identity sidecars; `.identity.yml` and `.identity.json` stay excluded from reference indexing. Preserve unchanged document mtimes, databases, index metadata, and agent mappings. Persist original skill names in the existing agent mapping; use their `safePathSegment()` values to resolve hashed names with fail-open rejection of unknown/ambiguous segments and agent visibility checks. Discovery reads published snapshots without migrating or rebuilding them.
+Agents share a QMD snapshot only when the embedding model, dimension and complete catalog of exact skill names and resolved source paths match. Use the same snapshot segments in catalog signatures, document paths and hit attribution. Attribute hits by their published document path and reject unknown segments. Check the caller's currently visible catalog before using a published mapping. Reuse unchanged snapshots across restarts using the persisted content signature of skill and reference paths, sizes and mtimes. Preserve unchanged document mtimes. Exclude identity sidecars from reference indexing. Discovery reads current published snapshots without rebuilding them. Full registration builds the new catalog layout after upgrade, and existing index garbage collection retires unreferenced snapshots.
 
 Skill-index GC is full-registration-only and shares the existing QMD refresh cadence. Catalog operations queue FIFO per coordinator before the one-second external lock wait. Zero-wait maintenance skips a busy queue. Catalog locking must cover mapping writes, lease registration, and reclamation; per-instance lifetime pins protect stores through close, including discovery, build, search, embedding, and rotation. Preserve all referenced indexes. Track unreferenced/retired-agent grace in `qmd/skills/gc.json` (24 hours each), reset orphan age on mapping publication or lease acquisition, and reread mappings before deletion. Invalid mappings, unknown lease ownership, symlinks, or busy builds must prevent deletion. Retire agent mappings only from a complete current runtime registry, not stale registration data or query inactivity. Shared active references preserve indexes; do not delete sessions, stats, or Review state.
 
@@ -178,7 +178,7 @@ Operation-level `review` metadata retains batch/event/agent IDs, time, rationale
 exact evidence/digests and the previous relation. Retain imported `sourceGraphDigest`
 on updates. Never compact Review history implicitly. Keep the history of reviewed ordered pairs, including tombstones. Validate the proposed batch against the staged manifest. The parent publishes the graph and retains the batch receipt through cancellation.
 
-Existing author imports remain readable as private ontology-compatible JSONL. The plugin includes runtime graph replay, source registration and automatic relation Review. The former offline relation-import and full-rebuild CLIs have been retired. Removing only `related-skills` preserves imported identities. Other evidence or source changes invalidate affected edges.
+Existing author imports remain readable as private graph JSONL. The plugin includes runtime graph replay, source registration and automatic relation Review. Removing only `related-skills` preserves imported identities. Other evidence or source changes invalidate affected edges.
 
 Relation expansion and relation scoring are always active when usable graph
 evidence exists; there is no enable switch. Expand only outgoing declarations from the first
@@ -281,18 +281,14 @@ folder hashes. A mismatch disables the affected hint; restoring exactly the
 same fingerprint permits the original evidence again. Reimport must recheck
 source graph content and current endpoint identities before publication. Preserve
 source reasons, labels and direction, without carrying old classification scores
-onto changed evidence. Keep the upstream ontology schema separate from these
-private runtime bindings and evidence fields.
+onto changed evidence. Keep source identity bindings and endpoint evidence in the private runtime graph schema.
 
 Stage and validate graph rebuilds before switching the formal graph, and retain a complete rollback backup. This does not reset sessions or statistics.
 
 Keep graph implementation in `src/skills/relation-graph.ts`, source bindings in `relation-sources.ts`, and bounded routing expansion in
 `related.ts`. Runtime tools never parse legacy declarations. Graph records use
 five operations (create/update/delete/relate/unrelate), distinct from the six
-relation labels. Preserve the pinned upstream fixture bytes and hash; its
-path-specific whitespace exception is intentional. Compatibility tests check
-validator error lists, not merely successful process exit, and use the existing
-YAML parser without adding a Python runtime dependency.
+relation labels.
 
 Graph publication and plugin deployment are separate operations. Subsequent reads
 refresh a changed graph; graph-backed tools and routing share the same graph.
@@ -330,7 +326,7 @@ Review scheduling uses `IntentReviewScheduler` to debounce runs after a turn fin
 
 A successful normal `skill_view` of the complete `SKILL.md` invokes the host's `runtime.skills.recordUsed()`, with `bundled` and `workspace` source categories. Companion files and isolated Review inspections do not record usage. A missing skill returns up to ten fuzzy-matched visible suggestions. Companion-file responses contain their relative file name and content without a main-document path.
 
-Use private retained session evidence and `skill_list` / `skill_search` with `show_stats` to check recorded usage. Read Review receipts and graph history for publication evidence. Review v9 accepts and discards old `reviewedSkillEpochs`, `correctionGoal` and `suggestedChange` fields. The runtime-health audit and usage backfill CLIs have been retired.
+Use private retained session evidence and `skill_list` / `skill_search` with `show_stats` to check recorded usage. Read Review receipts and graph history for publication evidence. Review v9 accepts and discards old `reviewedSkillEpochs`, `correctionGoal` and `suggestedChange` fields.
 
 ## Runtime configuration and acceptance
 
@@ -339,10 +335,16 @@ name matching defaults to `maxEditDistance: 2`, `minJaccardScore: 0.5`, and an
 empty `genericTokens` list; generic tokens suppress only single-token automatic
 matches. Recent context defaults to five turns and 1,000 characters per role.
 Review model resolution is configured model → session model → agent primary →
-configured fallback. Selection has no fallback retries. Audit `--days` accepts
-1–90 and compares the last seven complete UTC days with the preceding seven;
-retained sessions normally cover about 14 days. Unsupported present schemas fail
-the audit. Absent sections are unavailable. Review reports separate skipped preparations from completed events. Only completed events contribute to outcome rates and last completion time.
+configured fallback. Selection has no fallback retries. Review receipts
+distinguish skipped preparations from completed events.
+
+Before upgrading, remove the old plugin top-level `decisionModel` and
+`routing.scope.allowedChatIds` and `routing.scope.deniedChatIds` keys.
+Configure Decision models with host `agents.defaults.decisionModel` and
+`agents.entries.<id>.decisionModel`. Recheck routing scope in an isolated
+profile. Earlier releases enforced chat-ID allowlists and denylists.
+`routing.scope.agents` and `routing.scope.chatTypes` apply to entire agent
+and chat-type groups and cannot reproduce individual chat exceptions.
 
 Required `qmd.embedding` and `qmd.expansion` fields are enforced by the strict manifest, and the optional QMD-only `qmd.jev` endpoint. Configure native Decision through the host agent settings. Validate configuration changes in an isolated profile before applying them; do not change live settings during tests. Keep native static selections in `skills.workingSet` and intentionally shared directories in `skills.sharedRoots` when default startup normalization is enabled. Prepare configuration changes, preconditions, Gateway restart impact and rollback together; apply only within the user's authorized scope. Do not reset telemetry or delete indexes as a routine maintenance step.
 

@@ -279,6 +279,7 @@ export function createRoutingPipeline({
               query: params.latestUserMessage,
               limit: policy.search.limit * 5,
               includeEvidence: true,
+              visibleSkills,
             },
             {
               conversation: params.conversation,

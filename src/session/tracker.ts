@@ -19,6 +19,9 @@ import { sanitizePromptInput } from "../classification/conversation.js";
 export const SESSION_RETENTION_MS = 14 * 24 * 60 * 60 * 1000;
 const MAX_COMPLETED_HISTORY = 16;
 const MAX_CACHED_SESSIONS = 256;
+export const SESSION_CHECKPOINT_WAIT_MS = 250;
+
+export type CheckpointResult = "persisted" | "lock-busy" | "failed";
 export interface SkillRecord {
   name: string;
   path: string;
@@ -217,30 +220,47 @@ const JSON_REVIEW_PARAM_KEYS = new Set(["keywords"]);
 const SENSITIVE_REVIEW_PARAM_KEY_PATTERN =
   /api[_-]?key|authorization|body|content|cookie|credential|headers|password|prompt|secret|text|token/i;
 
+const SENSITIVE_REVIEW_PARAM_VALUE_PATTERNS = [
+  /[a-z][a-z0-9+.-]*:\/\/[^\s/?#@]+@/i,
+  /\bauthorization["']?\s*[:=]|\bbearer\s+\S/i,
+  /(?:\b|_)(?:api[-_]?key|(?:access[-_]?|refresh[-_]?|auth[-_]?)?token|password|passwd|secret|credential|client[-_]?secret)["']?\s*[:=]/i,
+  /--(?:api[-_]?key|(?:access[-_]?|refresh[-_]?|auth[-_]?)?token|password|passwd|secret|credential|client[-_]?secret)\s+\S/i,
+  /-----(?:BEGIN|END) [A-Z0-9 ]*PRIVATE KEY-----/i,
+  /\b(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-|AIza|AKIA|ASIA)[A-Za-z0-9_-]+/,
+  /\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/,
+];
+
+function hasSensitiveToolValue(value: string): boolean {
+  // Decode ASCII escapes for detection only, including URL query keys.
+  const decoded = value.replace(/%([a-f0-9]{2})/gi, (_, hex: string) =>
+    String.fromCharCode(Number.parseInt(hex, 16)),
+  );
+  return SENSITIVE_REVIEW_PARAM_VALUE_PATTERNS.some(
+    (pattern) => pattern.test(value) || pattern.test(decoded),
+  );
+}
+
 function stringifyReviewParamValue(
   value: unknown,
   key?: string,
 ): string | undefined {
-  if (value === null || value === undefined) return;
-  if (["string", "number", "boolean"].includes(typeof value)) {
-    return truncate(String(value), REVIEW_PARAM_MAX_CHARS);
+  if (typeof value === "string") {
+    return hasSensitiveToolValue(value)
+      ? undefined
+      : truncate(value, REVIEW_PARAM_MAX_CHARS);
   }
-  if (Array.isArray(value)) {
-    if (key && JSON_REVIEW_PARAM_KEYS.has(key)) {
-      const strings = value.filter(
-        (item): item is string => typeof item === "string",
-      );
-      return truncate(JSON.stringify(strings), REVIEW_PARAM_MAX_CHARS);
-    }
-    return truncate(
-      value
-        .map((item) => stringifyReviewParamValue(item))
-        .filter((item): item is string => Boolean(item))
-        .join(", "),
-      REVIEW_PARAM_MAX_CHARS,
-    );
-  }
-  return;
+  if (typeof value === "number" || typeof value === "boolean")
+    return String(value);
+  if (!Array.isArray(value)) return;
+  const values = value
+    .map((item) => stringifyReviewParamValue(item))
+    .filter((item): item is string => Boolean(item));
+  return truncate(
+    key && JSON_REVIEW_PARAM_KEYS.has(key)
+      ? JSON.stringify(values)
+      : values.join(", "),
+    REVIEW_PARAM_MAX_CHARS,
+  );
 }
 
 export function sanitizeToolParamsForReview(
@@ -648,9 +668,7 @@ export class SessionTracker {
         ),
     );
     const candidate =
-      inactive ??
-      entries.find(([id]) => !this.stagedToolData.has(id)) ??
-      entries[0];
+      inactive ?? entries.find(([id]) => !this.stagedToolData.has(id));
     if (candidate) this.sessionData.delete(candidate[0]);
   }
 
@@ -774,17 +792,18 @@ export class SessionTracker {
             } satisfies SessionData);
         initializeSkillTurnCount(draft);
         const staged = this.stagedToolData.get(params.sessionId);
-        let stagedApplied = false;
+        const appliedKeys = new Set<string>();
         if (staged) {
           for (const turn of [draft.current, ...(draft.history ?? [])]) {
-            const data = turn.turnKey && staged.get(turn.turnKey);
-            if (!data) continue;
+            const key = turn.turnKey;
+            const data = key && staged.get(key);
+            if (!key || !data) continue;
             mergeSessionState(turn, data);
-            stagedApplied = true;
+            appliedKeys.add(key);
           }
         }
         const mutation = params.mutate(draft);
-        if (mutation.changed || stagedApplied) {
+        if (mutation.changed || appliedKeys.size) {
           trimCompletedHistory(draft);
           for (const turn of [draft.current, ...(draft.history ?? [])]) {
             for (const call of turn.toolCalls ?? []) {
@@ -792,7 +811,10 @@ export class SessionTracker {
             }
           }
           writeJsonAtomic(filePath, draft, { mode: 0o600 });
-          this.stagedToolData.delete(params.sessionId);
+          if (staged) {
+            for (const key of appliedKeys) staged.delete(key);
+            if (!staged.size) this.stagedToolData.delete(params.sessionId);
+          }
         }
         this.cacheSession(draft);
         return mutation.result;
@@ -804,18 +826,25 @@ export class SessionTracker {
       : { acquired: true, result: locked };
   }
 
-  async checkpointToolData(sessionId: string): Promise<void> {
-    if (!this.stagedToolData.has(sessionId) || this.disposed) return;
+  async checkpointToolData(
+    sessionId: string,
+    maxWaitMs = 0,
+  ): Promise<CheckpointResult> {
+    if (this.disposed) return "failed";
+    if (!this.stagedToolData.has(sessionId)) return "persisted";
     try {
-      await this.mutateSession({
+      const outcome = await this.mutateSession({
         sessionId,
-        maxWaitMs: 0,
+        maxWaitMs,
         mutate: () => ({ result: true, changed: false }),
       });
+      if (!outcome.acquired) return "lock-busy";
+      return this.stagedToolData.has(sessionId) ? "failed" : "persisted";
     } catch (error) {
       logger.warn(
         formatErrorDiagnostic("failed to checkpoint session tools", error),
       );
+      return "failed";
     }
   }
 
@@ -1202,6 +1231,7 @@ export class SessionTracker {
   }
 
   cleanup(sessionId: string, options: { deleteFile: boolean }): void {
+    if (!options.deleteFile && this.stagedToolData.has(sessionId)) return;
     this.sessionData.delete(sessionId);
     this.stagedToolData.delete(sessionId);
     if (!options.deleteFile) return;

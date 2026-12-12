@@ -91,7 +91,7 @@ async function publish(
   await fs.writeFile(path.join(dir, "skill-search.sqlite"), "fixture database");
   await fs.mkdir(path.join(root, "qmd/skills/agents"), { recursive: true });
   writeJsonAtomic(path.join(root, "qmd/skills/agents", `${agentId}.json`), {
-    schemaVersion: 1,
+    schemaVersion: 2,
     fingerprint,
     allowedSkillNames: names,
   });
@@ -134,11 +134,16 @@ describe("skill discovery live mappings", () => {
     const target = path.join(root, "qmd/skills/agents/main.json");
     for (const value of [
       {
-        schemaVersion: 1,
+        schemaVersion: 2,
         fingerprint: "b".repeat(64),
         allowedSkillNames: ["alpha"],
       },
-      { schemaVersion: 1, fingerprint: "a".repeat(64), allowedSkillNames: [1] },
+      { schemaVersion: 2, fingerprint: "a".repeat(64), allowedSkillNames: [1] },
+      {
+        schemaVersion: 1,
+        fingerprint: "a".repeat(64),
+        allowedSkillNames: ["alpha"],
+      },
     ]) {
       writeJsonAtomic(target, value);
       expect(await search(index)).toBeUndefined();

@@ -55,7 +55,7 @@ flowchart TD
 | Component           | Role                                                                                                                   |
 | ------------------- | ---------------------------------------------------------------------------------------------------------------------- |
 | Skill catalog       | Resolves the invoking agent's visible skills and provides discovery/loading tools.                                     |
-| QMD skill index     | Searches metadata, bodies and references through a shared index. Each agent has its own visibility mapping.            |
+| QMD skill index     | Searches metadata, bodies and references. Agents with identical visible skill catalogs share an index.                 |
 | Decision selector   | Evaluates the combined candidate pool against the conversation and configured relevance thresholds.                    |
 | Prompt integration  | Adds a static working set and compact, advisory dynamic context through OpenClaw hooks.                                |
 | Background reviewer | Inspects completed turns and skill documents and can propose graph changes.                                            |
@@ -81,7 +81,7 @@ When OpenClaw supplies a native request admission ID, prompt rebuilds for that r
 
 Review is disabled by default. When enabled, it schedules a background check of skill relations on every tenth qualifying turn in a session. A completed turn qualifies if Skill Harness recommended a skill or recorded a successful skill load. A turn with several skills counts once. Turns with neither leave the count unchanged. The reviewer starts with the skills from the turn that reached the interval and may find that the graph needs no change.
 
-The plugin also keeps individual skill usage and adoption totals, last use time and seven days of usage counts. Session history retains the latest 16 completed turns.
+The plugin also keeps individual skill usage and adoption totals, last use time and seven days of usage counts. Session history retains the latest 16 completed turns. The plugin omits tool parameter values that match credential patterns before buffering and again before writing session files. Session closure attempts a bounded checkpoint and retains pending tool and skill-load evidence in memory if it cannot write.
 
 The Review execution module loads only when Review is enabled and the turn reaches the configured interval. After asynchronous loading and snapshot preparation, the plugin rechecks lifecycle cancellation, scheduler disposal, host hook validity, and the originating turn before queueing work. Pipeline events remain synchronous. QMD itself remains loaded on demand.
 
@@ -92,6 +92,14 @@ The reviewer works with staged snapshots in a temporary workspace. It receives r
 ## Installation and setup
 
 Use OpenClaw **2026.12.10**, Node.js **26.12.1 or later**, and the pnpm version declared in [package.json](package.json). `package.json#openclaw.compat.minGatewayVersion` specifies the minimum compatible Gateway and the package pins its peer dependency to this release. Development CI uses Node.js 26.
+
+### Upgrade an existing installation
+
+1. Before loading the new plugin, remove the old top-level `decisionModel` and the keys `routing.scope.allowedChatIds` and `routing.scope.deniedChatIds` from `plugins.entries.skill-harness.config`. The strict manifest rejects these keys.
+2. Configure the routing Decision model in OpenClaw under `agents.defaults.decisionModel` or `agents.entries.<id>.decisionModel`. Use a host-configured provider and model.
+3. Recheck routing scope before enabling it. Older versions enforced the chat-ID allowlist and denylist. The current `routing.scope.agents` and `routing.scope.chatTypes` apply to entire agent and chat-type groups, so they cannot reproduce per-chat exceptions. Verify that the new scope admits only the intended conversations.
+
+The first refresh builds indexes for the new catalog layout. Until a catalog is published, search can return name matches in degraded mode. Keep a consistent offline backup of the existing index database, WAL/SHM, agent mappings, snapshot metadata and leases if you may need to roll back.
 
 ### 1. Build and install
 
@@ -136,7 +144,7 @@ The optional routing gate and candidate selection call OpenClaw's native Decisio
 
 Skill and relation questions share one full batch per eligible turn. Empty pools make no evaluation call; hook rebuilds reuse the same turn's in-flight or terminal result. Neither route retries, splits batches, nor trims candidates to fit a provider. Full-batch preflight rejects more than 256 questions, 1 MiB of JSON, 20,000 nodes, or depth 32; a provider's smaller limits may return `unsupported-input`, which skips selection. `routing.timeoutMs` defaults to 5,000 ms; host evaluation uses at most 30,000 ms. Host requests use the public Decision V1 API without model or thinking overrides. Turn deadlines and plugin shutdown cancel selection; static context remains available.
 
-Managed skill searches keep `rerank: false`; query expansion continues to use `qmd.expansion`. `qmd.jev` can supply QMD's search-strategy/HyDE assistance and native reranking configuration. Omitting it does **not** disable all QMD Jev behavior: native `TYPESAFE_API_KEY`, `TYPESAFE_BASE_URL`, and `TYPESAFE_DEFAULT_MODEL` environment sources and QMD's Jev expansion path remain available. Neither plugin nor host `decisionModel` is forwarded to QMD. Changing plugin `decisionModel` does not rotate QMD stores; changing `qmd.jev` drains active operations and reopens the same database without changing the embedding fingerprint. The strict manifest rejects unknown fields.
+Managed skill searches keep `rerank: false`; query expansion continues to use `qmd.expansion`. `qmd.jev` can supply QMD's search-strategy/HyDE assistance and native reranking configuration. Omitting it does **not** disable all QMD Jev behavior: native `TYPESAFE_API_KEY`, `TYPESAFE_BASE_URL`, and `TYPESAFE_DEFAULT_MODEL` environment sources and QMD's Jev expansion path remain available. OpenClaw uses the host Decision model for routing. Changing `qmd.jev` drains active operations and reopens the same QMD database with the same embedding fingerprint. The strict manifest rejects unknown fields.
 
 External plugins need `hooks.allowConversationAccess: true` to register conversation hooks, including automatic prompt routing and end-of-turn Review. Keep `hooks` beside `config`, not inside it. Prompt modification is allowed by default; an explicit `hooks.allowPromptModification: false` disables the prompt hook even with conversation access. The plugin does not grant itself these permissions. See [OpenClaw hook permissions](https://docs.openclaw.ai/plugins/hooks#permissions-and-scope).
 
@@ -316,7 +324,7 @@ Each Review may propose up to eight create/update/delete changes, including chan
 
 Review retains author provenance, operation history and deletion records. Schema-v9 Review receipts record the number of committed graph operations, the batch ID and the outcome.
 
-Every triggered run with eligible relation seeds must return separate `relationReview.existing` and `relationReview.discovery` assessments: `changes-proposed`, `no-change`, or `not-applicable` where permitted. These assessments describe model-reported inspection and proposals, not committed changes or proof of improved outcomes. `relationPreparation` records readiness, fixed skip reasons and aggregate capture counts; `relationSearchCount` records search attempts. A discovery `no-change` assessment requires at least one nonempty search attempt; an unavailable search still counts as an attempt, not a successful lookup. Existing `not-applicable` is valid only when the admitted evidence scope contains no existing relations. The runtime-health report separates these observations from committed relation operations.
+Every triggered run with eligible relation seeds must return separate `relationReview.existing` and `relationReview.discovery` assessments: `changes-proposed`, `no-change`, or `not-applicable` where permitted. These assessments describe model-reported inspection and proposals, not committed changes or proof of improved outcomes. `relationPreparation` records readiness, fixed skip reasons and aggregate capture counts; `relationSearchCount` records search attempts. A discovery `no-change` assessment requires at least one nonempty search attempt; an unavailable search still counts as an attempt, not a successful lookup. Existing `not-applicable` is valid only when the admitted evidence scope contains no existing relations.
 
 Rotation positions live in `review.json` and are capped at 256 seed groups. A stable seed group and neighbor list advance through successive batches; changing groups, catalog changes or cursor eviction can repeat earlier samples. Search is bounded exploration, not exhaustive coverage. Canceled runs with no committed work retain the no-record behavior.
 
@@ -363,24 +371,24 @@ The full accepted schema is in [`openclaw.plugin.json`](openclaw.plugin.json). C
 | `review.enabled`                                  | `false`                                                           | Enable automatic skill-relation review.                                                                    |
 | `review.thinking` / `timeoutSeconds`              | `"medium"` / `300`                                                | Reviewer reasoning level and run budget.                                                                   |
 
-## Runtime health and troubleshooting
+## Troubleshooting
 
-Use `skill_list` or `skill_search` with `show_stats` to inspect per-skill usage. Review outcomes and publication receipts are in the private Review log. The former runtime-health, usage backfill, and relation import/rebuild CLIs have been retired.
+Use `skill_list` or `skill_search` with `show_stats` to inspect per-skill usage. Review outcomes and publication receipts are in the private Review log.
 
 Runtime state lives separately from package files under `~/.openclaw/plugins/skill-harness/`: sessions, `stats.json`, `review.json`, managed `qmd/skills/` indexes, and optional `skill-relations/`. Keep runtime files and reports private.
 
-| Symptom                             | Check                                                                                                                                                                                |
-| ----------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Plugin fails to load                | Run `openclaw plugins doctor`; verify the build, required QMD settings, optional Decision endpoints, and strict manifest schema.                                                     |
-| No dynamic context                  | Check enabled state, agent/chat scope, index readiness, endpoints, thresholds and limits. No eligible candidates or failed selection intentionally inject no dynamic context.        |
-| Search is unavailable after install | Allow background indexing to complete. Check the embedding and expansion endpoints and inspect skill-index refresh diagnostics.                                                      |
-| Review proposes no new edge         | Check that Review is enabled, a trigger fired, eligible seeds were captured, and both endpoint skill documents support the proposed relation. A completed review may find no change. |
-| Relation graph stays unchanged      | Check preparation, both relation assessments and committed operations separately. A completed `nofinding` run can be healthy; see the verification steps below.                      |
-| Duplicate skill inventories         | Check native prompt suppression and migrate static selections to `skills.workingSet`.                                                                                                |
+| Symptom                             | Check                                                                                                                                                                                   |
+| ----------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Plugin fails to load                | Run `openclaw plugins doctor`; verify the build, required QMD settings, host Decision configuration and strict manifest schema.                                                         |
+| No dynamic context                  | Check enabled state, agent/chat scope, index readiness, host Decision model, thresholds and limits. No eligible candidates or failed selection intentionally inject no dynamic context. |
+| Search is unavailable after install | Allow background indexing to complete. Check the embedding and expansion endpoints and inspect skill-index refresh diagnostics.                                                         |
+| Review proposes no new edge         | Check that Review is enabled, a trigger fired, eligible seeds were captured, and both endpoint skill documents support the proposed relation. A completed review may find no change.    |
+| Relation graph stays unchanged      | Check preparation, both relation assessments and committed operations separately. A completed `nofinding` run can be healthy; see the verification steps below.                         |
+| Duplicate skill inventories         | Check native prompt suppression and migrate static selections to `skills.workingSet`.                                                                                                   |
 
 Skill-index refresh warnings include a JSON diagnostic suffix with the index fingerprint, failure phase, a fixed reason code, whether an existing store remains searchable, consecutive failures, retry delay, and a redacted error diagnostic (`errorName`, string `errorCode`, truncated `errorMessage`). A recovery message records the previous failure count when a later refresh and embedding check succeed. These fields survive the host's single-string logger contract. Credential assignments and `sk-` tokens are redacted; stacks, causes, raw provider bodies, queries, and credentials are excluded. Unknown failures use `operation-failed`. A refresh warning alone does not mean searches are unavailable.
 
-The plugin keeps the turn open through provider fallback attempts and finalizes it when OpenClaw publishes the settled run outcome. Statistics and Review cadence use that outcome. Finalization taking 25 seconds emits one slow warning with its current phase (finalization, inventory, statistics, or Review preparation). If the work finishes after the warning, a completion message records elapsed time and outcome. The timer only reports progress.
+The plugin keeps the turn open through provider fallback attempts and finalizes it when OpenClaw publishes the settled run outcome. Statistics and Review cadence use that outcome. Finalization taking 25 seconds emits one slow warning with its current phase (finalization, statistics, or Review preparation). If the work finishes after the warning, a completion message records elapsed time and outcome. The timer only reports progress.
 
 ### Verify relation Review after an upgrade
 
@@ -410,6 +418,6 @@ MIT.
 
 Run `pnpm run typecheck`, `pnpm run test`, `pnpm run build`, `pnpm run test:plugin-loader` and `pnpm pack --dry-run`. The package entry is `dist/index.js`. Unit tests run serially.
 
-The package uses the host Decision API and declares no direct TypeSafe SDK dependency. QMD retains its own remote provider configuration. Index metadata identifies shared snapshots by embedding model and dimension, separating only agents with conflicting winners for the same normalized skill name. A per-agent mapping controls which names each search can return.
+The package uses the host Decision API and declares no direct TypeSafe SDK dependency. QMD retains its own remote provider configuration. An index is keyed by the embedding model, vector dimension and complete catalog of exact skill names and their resolved source paths. Each search ranks documents from that catalog and attributes evidence using the published snapshot paths.
 
 A complete `skill_view` reports usage through the host SDK. Requests for companion files return the relative file and its content. Unmatched names return up to ten visible suggestions. `skills.suppressNativeSkillPrompt` and `skills.suppressNativeExtraDirs` use live settings to keep OpenClaw's native prompt and root normalization idempotent.

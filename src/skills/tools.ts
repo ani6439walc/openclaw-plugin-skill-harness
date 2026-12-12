@@ -291,6 +291,7 @@ export function registerSkillTools(
                     query,
                     limit,
                     includeEvidence: showEvidence,
+                    visibleSkills: inventory,
                   },
                   { candidateTokens: matchedTokens },
                 ));

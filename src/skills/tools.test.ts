@@ -390,6 +390,7 @@ describe("registerSkillTools", () => {
         query: "react ui",
         limit: 20,
         includeEvidence: true,
+        visibleSkills: expect.any(Array),
         expansionContext: expect.stringContaining(
           "Detected candidate skill terms in user query:\nreact",
         ),
@@ -564,6 +565,7 @@ describe("registerSkillTools", () => {
         query: "react",
         limit: 20,
         includeEvidence: true,
+        visibleSkills: expect.any(Array),
         expansionContext: expect.stringContaining(
           "Detected candidate skill terms in user query:\nreact",
         ),

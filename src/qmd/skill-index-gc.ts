@@ -222,7 +222,7 @@ export function createSkillIndexGc(params: {
         allowedSkillNames?: unknown;
       }>(target);
       if (
-        data?.schemaVersion !== 1 ||
+        (data?.schemaVersion !== 1 && data?.schemaVersion !== 2) ||
         typeof data.fingerprint !== "string" ||
         !fingerprintPattern.test(data.fingerprint) ||
         !Array.isArray(data.allowedSkillNames) ||

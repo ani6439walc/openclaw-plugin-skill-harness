@@ -124,7 +124,7 @@ export function createToolLifecycle(
     pendingToolCalls.delete(toolCallKey);
     pendingToolCalls.set(toolCallKey, {
       name: event.toolName,
-      params: event.params,
+      params: sanitizeToolParamsForReview(event.params) ?? {},
       association,
     });
     if (pendingToolCalls.size > maxPendingToolCalls) {

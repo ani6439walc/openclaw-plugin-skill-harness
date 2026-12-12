@@ -294,6 +294,103 @@ describe("SessionTracker", () => {
     expect(fs.statSync(file).mode & 0o777).toBe(0o600);
   });
 
+  it("omits sensitive values from allowlisted fields before staging and before rewriting older evidence", async () => {
+    const sessionId = "credential-fixture";
+    const turnKey = await persistSessionFixture(tracker, sessionId, {
+      current: { input: "fixture" },
+    });
+    const file = sessionsPath(sessionId + ".json", tempDir);
+    const fixtures = [
+      {
+        command:
+          'curl -H "Authorization: Basic Zml4dHVyZTpkdW1teQ==" https://example.invalid',
+      },
+      { command: 'curl -H "Bearer fixture-bearer-value"' },
+      { url: "https://fixture-user:fixture-password@example.invalid/path" },
+      { url: "https://example.invalid/?%61pi_key=fixture-url-value" },
+      { query: "credentials password=fixture-password secret=fixture-secret" },
+      { command: "OPENAI_API_KEY=fixture-api-value exec echo ok" },
+      { command: "example --token fixture-option-value" },
+      {
+        command:
+          "echo -----BEGIN OPENSSH PRIVATE KEY-----\nfixture-private-key",
+      },
+      { query: "lookup sk-fixturevalue" },
+      { query: "lookup ghp_fixturevalue" },
+      { query: "lookup xoxb-fixturevalue" },
+      { command: "x".repeat(496) + " token=fixture-after-cutoff" },
+    ];
+    await tracker.mergeTurnAndPersist({
+      sessionId,
+      expectedTurnKey: turnKey,
+      bufferToolCalls: true,
+      data: {
+        toolCalls: [
+          ...fixtures.map((params, i) => ({
+            toolCallId: "fixture-" + i,
+            name: "exec",
+            params,
+          })),
+          {
+            toolCallId: "safe",
+            name: "search",
+            params: {
+              query: "road conditions",
+              keywords: ["road", "token=fixture-array-value"],
+              urls: [
+                "https://example.invalid",
+                "https://user:fixture-array-password@example.invalid",
+              ],
+            },
+          },
+        ],
+      },
+    });
+    const staged = () => {
+      const pending = Reflect.get(tracker, "stagedToolData") as Map<
+        string,
+        Map<string, Partial<SessionState>>
+      >;
+      return pending
+        .get(sessionId)
+        ?.get(turnKey)
+        ?.toolCalls?.map((call) => call.params);
+    };
+    const expected = [
+      ...fixtures.map(() => ({})),
+      {
+        query: "road conditions",
+        keywords: '["road"]',
+        urls: "https://example.invalid",
+      },
+    ];
+    expect(staged()).toEqual(expected);
+    const legacy = JSON.parse(fs.readFileSync(file, "utf8"));
+    fs.writeFileSync(file, "{");
+    await expect(tracker.checkpointToolData(sessionId)).resolves.toBe("failed");
+    expect(staged()).toEqual(expected);
+    legacy.current.toolCalls = [
+      {
+        toolCallId: "old",
+        name: "exec",
+        params: { command: "curl --password=fixture-legacy-value" },
+      },
+    ];
+    fs.writeFileSync(file, JSON.stringify(legacy));
+
+    await expect(tracker.checkpointToolData(sessionId)).resolves.toBe(
+      "persisted",
+    );
+    const raw = fs.readFileSync(file, "utf8");
+    expect(
+      JSON.parse(raw).current.toolCalls.map(
+        (call: { params: unknown }) => call.params,
+      ),
+    ).toEqual([{}, ...expected]);
+    expect(raw).not.toContain("fixture-legacy-value");
+    expect(fs.statSync(file).mode & 0o777).toBe(0o600);
+  });
+
   it("retains sixteen completed history turns without evicting an unsettled predecessor", async () => {
     const sessionId = "bounded-history";
     const pending = await persistSessionFixture(tracker, sessionId, {

@@ -475,7 +475,7 @@ describe("createSkillQmdIndex real QMD integration", () => {
         "discovery beta switch",
       );
       expect(await search("alphadiscoverymarker")).toEqual([]);
-      expect(modes.filter((mode) => mode === true)).toHaveLength(1);
+      expect(modes.filter((mode) => mode === true)).toHaveLength(2);
       expect(publications).toBe(2);
     } finally {
       await discovery.close();
@@ -483,7 +483,7 @@ describe("createSkillQmdIndex real QMD integration", () => {
     }
   });
 
-  it("incrementally embeds changed documents in one SQLite and lazy-opens it after restart", async () => {
+  it("incrementally embeds changes within a catalog and reuses published partitions", async () => {
     const fixture = await createEmbeddingFixture();
     const dataRoot = await mkdtemp(
       path.join(tmpdir(), "skill-harness-real-qmd-index-"),
@@ -603,12 +603,22 @@ describe("createSkillQmdIndex real QMD integration", () => {
     );
 
     await scheduler.yield();
+    const readMapping = async (agentId: string) =>
+      JSON.parse(
+        await readFile(
+          path.join(dataRoot, "qmd/skills/agents", agentId + ".json"),
+          "utf8",
+        ),
+      );
+    const expandedCatalog = await readMapping("main");
     const beforeRemovalRequests = fixture.inputs.length;
     index.schedule("main", { skills: [alpha, beta], sourceRoots });
     await waitUntil(
-      () => completedEmbeds === 4,
-      "removed-document refresh did not finish",
+      async () =>
+        (await readMapping("main")).fingerprint !== expandedCatalog.fingerprint,
+      "original catalog mapping was not restored",
     );
+    expect(completedEmbeds).toBe(3);
     expect(fixture.inputs).toHaveLength(beforeRemovalRequests);
 
     await scheduler.yield();
@@ -623,7 +633,13 @@ describe("createSkillQmdIndex real QMD integration", () => {
         ),
       "shared-agent mapping did not publish",
     );
-    expect(completedEmbeds).toBe(4);
+    await waitUntil(
+      () => completedEmbeds === 4,
+      "subset catalog embed did not finish",
+    );
+    expect((await readMapping("lite")).fingerprint).not.toBe(
+      (await readMapping("main")).fingerprint,
+    );
     const mainResults = await index.search({
       agentId: "main",
       query: "alphaversiontwo",
@@ -636,7 +652,7 @@ describe("createSkillQmdIndex real QMD integration", () => {
     });
     expect(mainResults?.map((result) => result.name)).toContain("alpha");
     expect(liteResults ?? []).toEqual([]);
-    expect(new Set(databasePaths).size).toBe(1);
+    expect(new Set(databasePaths).size).toBe(3);
 
     const documentInputsBeforeRestart = flattenedInputs(fixture).filter(
       (input) =>

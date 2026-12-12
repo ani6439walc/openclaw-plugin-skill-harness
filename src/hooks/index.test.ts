@@ -9,6 +9,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { OpenClawPluginApi } from "../api.js";
+import { FileLock, sessionsPath } from "../file-utils.js";
+import { SessionTracker } from "../session/tracker.js";
 import { resolveConfig } from "../config.js";
 import { formatConversationExpansionContext } from "./index.js";
 import { SKILL_HARNESS_SYSTEM_CONTEXT as BASE_SKILL_HARNESS_SYSTEM_CONTEXT } from "./system-context.js";
@@ -58,6 +60,76 @@ describe("createHookHandlers session cleanup", () => {
       });
     },
   );
+
+  it("retains unflushed tool calls and skill loads when the session-end checkpoint is contended", async () => {
+    const root = fs.mkdtempSync(
+      path.join(os.tmpdir(), "skill-session-end-lock-"),
+    );
+    const tracker = SessionTracker.create(root);
+    const sessionId = "ended-with-pending-evidence";
+    const turnKey = "turn";
+    const file = sessionsPath(sessionId + ".json", root);
+    const lock = new FileLock(file);
+    const handlers = createHookHandlers({
+      tracker,
+      api: { config: {} } as OpenClawPluginApi,
+      config: () => resolveConfig({}),
+    });
+    const ctx = { sessionId };
+    const end = () =>
+      handlers.onSessionEnd({ sessionId, messageCount: 1 }, ctx);
+    const toolCalls = [
+      { toolCallId: "call", name: "read", params: { path: "guide.txt" } },
+    ];
+    const skillsUsed = [
+      { name: "workshop-guide", path: "/skills/workshop-guide/SKILL.md" },
+    ];
+    try {
+      await tracker.preparePromptTurn({
+        sessionId,
+        runId: turnKey,
+        agentId: "main",
+        input: "fixture",
+        startedAt: new Date().toISOString(),
+      });
+      expect(await lock.acquire()).toBe(true);
+      await expect(
+        tracker.mergeTurnAndPersist({
+          sessionId,
+          expectedTurnKey: turnKey,
+          bufferToolCalls: true,
+          data: { toolCalls, skillsUsed },
+        }),
+      ).resolves.toBe("applied");
+      await expect(tracker.checkpointToolData(sessionId)).resolves.toBe(
+        "lock-busy",
+      );
+      await end();
+      expect(
+        JSON.parse(fs.readFileSync(file, "utf8")).current,
+      ).not.toHaveProperty("toolCalls");
+      expect(
+        JSON.parse(fs.readFileSync(file, "utf8")).current,
+      ).not.toHaveProperty("skillsUsed");
+      expect(tracker.getCurrentState(sessionId)).toMatchObject({
+        toolCalls,
+        skillsUsed,
+      });
+
+      lock.release();
+      await end();
+      expect(JSON.parse(fs.readFileSync(file, "utf8")).current).toMatchObject({
+        toolCalls,
+        skillsUsed,
+      });
+      expect(tracker.getCurrentState(sessionId)).toBeUndefined();
+    } finally {
+      lock.release();
+      await handlers.disposePromptWork();
+      tracker.dispose();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
 
   it.each(["new", "shutdown", undefined] as const)(
     "runs expired session retention cleanup when session_end reason is %s",
