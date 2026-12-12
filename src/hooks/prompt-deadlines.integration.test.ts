@@ -307,9 +307,9 @@ describe("prompt routing deadlines", () => {
   it("does not admit retrieval after cancellation during inventory discovery", async () => {
     const f = fixture();
     const release = deferred<void>(undefined);
-    const original = skillInventory.listAvailableSkills;
+    const original = skillInventory.scanAvailableSkills;
     let discovering = false;
-    vi.spyOn(skillInventory, "listAvailableSkills").mockImplementation(
+    vi.spyOn(skillInventory, "scanAvailableSkills").mockImplementation(
       async (params) => {
         const result = await original(params);
         if (!params.source) {

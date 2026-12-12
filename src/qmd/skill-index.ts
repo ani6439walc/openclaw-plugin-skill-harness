@@ -529,6 +529,8 @@ type SharedIndexState = {
   releasePin?: () => void;
   pinning?: Promise<boolean>;
   retiring?: Promise<void>;
+  retirementRetryTimer?: unknown;
+  retirementFailures?: number;
   activeOperations: number;
   drained?: Promise<void>;
   resolveDrained?: () => void;
@@ -550,6 +552,13 @@ type SharedIndexState = {
   publishedConnection?: string;
   usable: boolean;
 };
+
+function retryDelayMs(failures: number): number {
+  return Math.min(
+    INITIAL_RETRY_DELAY_MS * 2 ** (failures - 1),
+    MAX_RETRY_DELAY_MS,
+  );
+}
 
 function normalizeAgentId(agentId: string): string {
   return agentId.trim().toLowerCase() || "main";
@@ -840,18 +849,57 @@ export function createSkillQmdIndex(params: {
     agent.allowedSkillNames = mapping?.names ?? new Set();
     if (mapping) {
       const state = indexState(mapping.fingerprint);
-      state.agentIds.add(agentId);
+      referenceStore(state, agentId);
       state.usable = true;
+    }
+  }
+
+  function clearRetirementRetry(state: SharedIndexState): void {
+    if (state.retirementRetryTimer !== undefined) {
+      clearTimer(state.retirementRetryTimer);
+      state.retirementRetryTimer = undefined;
+    }
+    state.retirementFailures = undefined;
+  }
+
+  function referenceStore(state: SharedIndexState, agentId: string): void {
+    state.agentIds.add(agentId);
+    clearRetirementRetry(state);
+  }
+
+  function armRetirementRetry(
+    state: SharedIndexState,
+    isReferenced: () => boolean,
+  ): void {
+    if (closed || isReferenced() || state.retirementRetryTimer !== undefined)
+      return;
+    const failures = (state.retirementFailures ?? 0) + 1;
+    state.retirementFailures = failures;
+    try {
+      state.retirementRetryTimer = runInBackgroundContext(() =>
+        setTimer(() => {
+          state.retirementRetryTimer = undefined;
+          return runBackgroundTask(() => retireIdleStore(state, isReferenced));
+        }, retryDelayMs(failures)),
+      );
+    } catch (error) {
+      logger.warn(
+        formatErrorDiagnostic(
+          "qmd skill retirement retry admission failed",
+          error,
+        ),
+      );
     }
   }
 
   function retireIdleStore(
     state: SharedIndexState,
-    referenced = state.agentIds.size > 0,
+    isReferenced = () => state.agentIds.size > 0,
   ): Promise<void> | undefined {
     if (
       closed ||
-      referenced ||
+      isReferenced() ||
+      state.retirementRetryTimer !== undefined ||
       state.activeOperations ||
       state.refreshing ||
       state.opening ||
@@ -868,6 +916,7 @@ export function createSkillQmdIndex(params: {
         state.connectionSignature = undefined;
         state.releasePin?.();
         state.releasePin = undefined;
+        clearRetirementRetry(state);
       } catch (error) {
         logger.warn(
           `failed to close retired qmd skill index ${JSON.stringify({
@@ -875,6 +924,7 @@ export function createSkillQmdIndex(params: {
             ...safeErrorClassification(error),
           })}`,
         );
+        armRetirementRetry(state, isReferenced);
       }
     })().finally(() => {
       state.retiring = undefined;
@@ -1185,10 +1235,7 @@ export function createSkillQmdIndex(params: {
     phase: RefreshPhase,
   ): void {
     state.consecutiveFailures += 1;
-    const delayMs = Math.min(
-      INITIAL_RETRY_DELAY_MS * 2 ** (state.consecutiveFailures - 1),
-      MAX_RETRY_DELAY_MS,
-    );
+    const delayMs = retryDelayMs(state.consecutiveFailures);
     state.nextRetryAtMs = now() + delayMs;
     state.lastRefreshError = error;
     // Sticky until embed returns. A later timeout must not drop the forced rebuild.
@@ -1490,19 +1537,18 @@ export function createSkillQmdIndex(params: {
         }
         agent.expectedFingerprint = state.fingerprint;
         agent.requestedSkills = requestedSkills;
-        state.agentIds.add(agentId);
+        referenceStore(state, agentId);
         state.skillsByAgent.set(agentId, requestedSkills);
         state.revision++;
         return state;
       });
       schedulingWork = selected.catch(() => undefined);
       const state = await selected;
-      if (
-        !state ||
-        closed ||
-        (state.lastRefreshError && now() < state.nextRetryAtMs)
-      )
+      if (!state || closed || !state.agentIds.size) return;
+      if (now() < state.nextRetryAtMs) {
+        armRetry(state);
         return;
+      }
       await startRefresh(state);
     });
     agent.scheduling = scheduling;
@@ -1729,15 +1775,13 @@ export function createSkillQmdIndex(params: {
       const work = runBackgroundTask(async () => {
         await initialization;
         if (closed) return;
-        const active = params.activeAgentIds?.();
-        const activeIds = active
-          ? new Set(active.map(normalizeAgentId))
-          : undefined;
         for (const state of indexes.values()) {
-          const referenced = activeIds
-            ? [...state.agentIds].some((id) => activeIds.has(id))
-            : state.agentIds.size > 0;
-          const retiring = retireIdleStore(state, referenced);
+          const retiring = retireIdleStore(state, () => {
+            const activeIds = params.activeAgentIds?.()?.map(normalizeAgentId);
+            return activeIds
+              ? activeIds.some((id) => state.agentIds.has(id))
+              : state.agentIds.size > 0;
+          });
           if (retiring) await retiring;
         }
         if (closed) return;
@@ -1802,6 +1846,10 @@ export function createSkillQmdIndex(params: {
     },
     async close() {
       closed = true;
+      for (const state of indexes.values()) {
+        clearRetryTimer(state);
+        clearRetirementRetry(state);
+      }
       await maintenanceWork;
       await initialization;
       await discoveryWork;
@@ -1810,7 +1858,6 @@ export function createSkillQmdIndex(params: {
           .map((agent) => agent.scheduling)
           .filter((value): value is Promise<void> => value !== undefined),
       );
-      for (const state of indexes.values()) clearRetryTimer(state);
       await Promise.all(
         [...indexes.values()]
           .map((state) => state.refreshing)

@@ -157,16 +157,29 @@ describe("skill index maintenance lifecycle", () => {
     await fs.mkdir(orphan);
     store.close.mockRejectedValue(new Error("close failed"));
     active = [];
-    await index.maintenance!();
-    now += SKILL_INDEX_GC_GRACE_MS;
-    await index.maintenance!();
-    expect(store.close).toHaveBeenCalledTimes(2);
-    expect(await exists(dir)).toBe(true);
-    expect(await exists(path.join(root, "qmd/skills/agents/main.json"))).toBe(
-      true,
-    );
-    expect(await exists(orphan)).toBe(false);
-    store.close.mockResolvedValue(undefined);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      await index.maintenance!();
+      now += SKILL_INDEX_GC_GRACE_MS;
+      await index.maintenance!();
+      expect(store.close).toHaveBeenCalledOnce();
+      expect(vi.getTimerCount()).toBe(1);
+      await vi.advanceTimersToNextTimerAsync();
+      expect(store.close).toHaveBeenCalledTimes(2);
+      expect(await exists(dir)).toBe(true);
+      expect(await exists(path.join(root, "qmd/skills/agents/main.json"))).toBe(
+        true,
+      );
+      expect(await exists(orphan)).toBe(false);
+    } finally {
+      store.close.mockResolvedValue(undefined);
+      try {
+        await index.close();
+        expect(vi.getTimerCount()).toBe(0);
+      } finally {
+        vi.useRealTimers();
+      }
+    }
   });
 
   it("keeps a shared index and retires only the removed agent mapping", async () => {

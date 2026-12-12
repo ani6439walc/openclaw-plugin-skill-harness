@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as fs from "node:fs";
 import { emitAgentEvent } from "openclaw/plugin-sdk/agent-harness-runtime";
-import * as os from "node:os";
+import os from "node:os";
 import * as path from "node:path";
 import type { OpenClawPluginApi } from "./api.js";
 import { logger } from "./api.js";
@@ -355,6 +355,89 @@ describe("createPlugin", () => {
     expect(closeSkills).toHaveBeenCalledOnce();
   });
 
+  it("publishes complete scheduled catalogs and preserves the mapping after scanner EIO", async () => {
+    const skillRoot = path.join(stateDir, "skills");
+    const skillDir = path.join(skillRoot, "fixture");
+    fs.mkdirSync(skillDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(skillDir, "SKILL.md"),
+      "---\nname: fixture\ndescription: Fixture\n---\nBody.",
+    );
+    vi.spyOn(os, "homedir").mockReturnValue(path.join(stateDir, "home"));
+    vi.spyOn(skillRoots, "resolveOpenClawBundledSkillsDir").mockResolvedValue(
+      undefined,
+    );
+    createSkillIndexSpy.mockImplementation((params) => {
+      params.createStore = async () => ({
+        update: async () => ({}),
+        embed: async () => ({ errors: 0 }),
+        getStatus: async () => ({ needsEmbedding: 0 }),
+        close: async () => {},
+      });
+    });
+    const api = createApi({
+      pluginConfig: {
+        qmd: {
+          indexRefreshIntervalSeconds: 0,
+          embedding: {
+            baseUrl: "https://fixture.invalid",
+            model: "fixture-embedding",
+            apiKey: "fixture",
+          },
+          expansion: {
+            baseUrl: "https://fixture.invalid",
+            model: "fixture-expansion",
+            apiKey: "fixture",
+          },
+        },
+      },
+    });
+    createPlugin(api).register(api);
+    const { qmdSkillIndex, scheduleSkillSearchIndex } =
+      registerSkillToolsSpy.mock.calls[0][0];
+    const mappingPath = path.join(
+      stateDir,
+      "plugins",
+      "skill-harness",
+      "qmd",
+      "skills",
+      "agents",
+      "main.json",
+    );
+    await vi.waitFor(() =>
+      expect(qmdSkillIndex.getStatus("main")).toBe("ready"),
+    );
+    const mapping = fs.readFileSync(mappingPath, "utf8");
+    expect(JSON.parse(mapping).allowedSkillNames).toEqual(["fixture"]);
+
+    skills.clearSkillIndexCache();
+    const readDirectory = fs.promises.readdir;
+    let scanAttempts = 0;
+    vi.spyOn(fs.promises, "readdir").mockImplementation((...args) => {
+      if (args[0] === skillRoot && ++scanAttempts === 1) {
+        return Promise.reject(
+          Object.assign(new Error("temporary I/O failure"), { code: "EIO" }),
+        );
+      }
+      return Reflect.apply(readDirectory, fs.promises, args);
+    });
+    const schedule = vi.spyOn(qmdSkillIndex, "schedule");
+    await scheduleSkillSearchIndex("main");
+    expect(scanAttempts).toBe(1);
+    expect(schedule).not.toHaveBeenCalled();
+    expect(fs.readFileSync(mappingPath, "utf8")).toBe(mapping);
+
+    await scheduleSkillSearchIndex("main");
+    expect(scanAttempts).toBe(2);
+    expect(schedule).toHaveBeenCalledOnce();
+    expect(schedule).toHaveBeenCalledWith(
+      "main",
+      expect.objectContaining({
+        skills: [expect.objectContaining({ name: "fixture" })],
+      }),
+    );
+  });
+
   it("disposes failed QMD workers and their retries through fixture teardown", async ({
     onTestFinished,
   }) => {
@@ -362,7 +445,10 @@ describe("createPlugin", () => {
     vi.spyOn(skillRoots, "resolveOpenClawBundledSkillsDir").mockResolvedValue(
       undefined,
     );
-    vi.spyOn(skills, "listAvailableSkills").mockResolvedValue([]);
+    vi.spyOn(skills, "scanAvailableSkills").mockResolvedValue({
+      skills: [],
+      complete: true,
+    });
     const rejectStore = vi.fn(async () => {
       throw new Error("fixture index failure");
     });
@@ -404,7 +490,10 @@ describe("createPlugin", () => {
     vi.spyOn(skillRoots, "resolveOpenClawBundledSkillsDir").mockResolvedValue(
       undefined,
     );
-    vi.spyOn(skills, "listAvailableSkills").mockResolvedValue([]);
+    vi.spyOn(skills, "scanAvailableSkills").mockResolvedValue({
+      skills: [],
+      complete: true,
+    });
     let rejectBuild!: (error: Error) => void;
     const build = new Promise<never>((_resolve, reject) => {
       rejectBuild = reject;
@@ -471,15 +560,17 @@ describe("createPlugin", () => {
     let registry = "initial";
     let blockDiscovery = false;
     let release: (() => void) | undefined;
-    const blocked = new Promise<never[]>((resolve) => {
-      release = () => resolve([]);
-    });
+    const blocked = new Promise<{ skills: never[]; complete: boolean }>(
+      (resolve) => {
+        release = () => resolve({ skills: [], complete: true });
+      },
+    );
     const observations: unknown[] = [];
     const list = vi
-      .spyOn(skills, "listAvailableSkills")
+      .spyOn(skills, "scanAvailableSkills")
       .mockImplementation(async () => {
         observations.push(context.getStore());
-        return blockDiscovery ? blocked : [];
+        return blockDiscovery ? blocked : { skills: [], complete: true };
       });
     vi.spyOn(skillRoots, "resolveOpenClawBundledSkillsDir").mockResolvedValue(
       undefined,
@@ -561,7 +652,10 @@ describe("createPlugin", () => {
     vi.spyOn(skillRoots, "resolveOpenClawBundledSkillsDir").mockResolvedValue(
       undefined,
     );
-    vi.spyOn(skills, "listAvailableSkills").mockResolvedValue([]);
+    vi.spyOn(skills, "scanAvailableSkills").mockResolvedValue({
+      skills: [],
+      complete: true,
+    });
     const maintenance = vi.fn().mockRejectedValue(new Error("refresh failed"));
     createHookHandlersSpy.mockImplementation((deps) => {
       deps.qmdSkillIndex.maintenance = maintenance;
@@ -1072,7 +1166,10 @@ describe("createPlugin", () => {
     vi.spyOn(skillRoots, "resolveOpenClawBundledSkillsDir").mockResolvedValue(
       undefined,
     );
-    vi.spyOn(skills, "listAvailableSkills").mockResolvedValue([]);
+    vi.spyOn(skills, "scanAvailableSkills").mockResolvedValue({
+      skills: [],
+      complete: true,
+    });
     let current: unknown = {
       agents: { entries: { coder: {} } },
       plugins: {
@@ -1670,7 +1767,7 @@ describe("createPlugin", () => {
     const lock = new FileLock(path.join(relDir, "graph.jsonl"));
     expect(await lock.acquire()).toBe(true);
 
-    const listSpy = vi.spyOn(skills, "listAvailableSkills");
+    const listSpy = vi.spyOn(skills, "scanAvailableSkills");
     try {
       const api = createApi({
         registrationMode: "full",

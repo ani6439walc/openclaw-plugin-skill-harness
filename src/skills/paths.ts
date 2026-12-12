@@ -6,14 +6,17 @@ export async function resolveConfinedPath(
   root: string,
   candidate: string,
   includeSegment?: (name: string) => boolean,
+  onReadError?: (error: unknown) => void,
 ): Promise<string | undefined> {
   try {
     return await resolveFromRoot(
       await fs.realpath(root),
       candidate,
       includeSegment,
+      onReadError,
     );
-  } catch {
+  } catch (error) {
+    onReadError?.(error);
     return;
   }
 }
@@ -22,6 +25,7 @@ async function resolveFromRoot(
   rootReal: string,
   candidate: string,
   includeSegment?: (name: string) => boolean,
+  onReadError?: (error: unknown) => void,
 ): Promise<string | undefined> {
   try {
     const candidateReal = await fs.realpath(candidate);
@@ -36,7 +40,8 @@ async function resolveFromRoot(
     )
       return;
     return candidateReal;
-  } catch {
+  } catch (error) {
+    onReadError?.(error);
     return;
   }
 }
@@ -45,19 +50,23 @@ export async function resolveConfinedFile(
   root: string,
   candidate: string,
   includeSegment?: (name: string) => boolean,
+  onReadError?: (error: unknown) => void,
 ): Promise<string | undefined> {
   return regularFile(
-    await resolveConfinedPath(root, candidate, includeSegment),
+    await resolveConfinedPath(root, candidate, includeSegment, onReadError),
+    onReadError,
   );
 }
 
 async function regularFile(
   resolved: string | undefined,
+  onReadError?: (error: unknown) => void,
 ): Promise<string | undefined> {
   if (!resolved) return;
   try {
     if ((await fs.stat(resolved)).isFile()) return resolved;
-  } catch {
+  } catch (error) {
+    onReadError?.(error);
     return;
   }
 }

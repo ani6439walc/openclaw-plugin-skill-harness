@@ -11,6 +11,7 @@ import type { HookDeps, PluginHookBeforePromptBuildEvent } from "./types.js";
 
 vi.mock("../skills/index.js", () => ({
   listAvailableSkills: async () => [],
+  scanAvailableSkills: async () => ({ skills: [], complete: true }),
   resolveAvailableSkills: async () => [],
   resolveSkillInventory: async () => [],
 }));

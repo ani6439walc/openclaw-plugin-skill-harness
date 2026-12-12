@@ -29,7 +29,7 @@ import {
   runJevUnifiedRouting,
   buildRoutingContext,
 } from "../classification/index.js";
-import { listAvailableSkills } from "../skills/index.js";
+import { scanAvailableSkills } from "../skills/index.js";
 import type { AvailableSkill } from "../skills/types.js";
 import type { SkillQmdSearchHit } from "../qmd/skill-index.js";
 import { fuseNameAndQmdRrf, searchSkillIndex } from "../skills/search.js";
@@ -190,9 +190,9 @@ export function createRoutingPipeline({
       references: 0,
     };
 
-    let visibleSkills: AvailableSkill[] | undefined;
+    let inventory: Awaited<ReturnType<typeof scanAvailableSkills>> | undefined;
     try {
-      visibleSkills = await listAvailableSkills({
+      inventory = await scanAvailableSkills({
         api,
         usageStats: {},
         agentId: params.routing.effectiveAgentId,
@@ -201,10 +201,11 @@ export function createRoutingPipeline({
         sharedRoots: sharedRoots(),
       });
     } catch (error) {
-      logger.warn(formatErrorDiagnostic("listAvailableSkills failed", error));
+      logger.warn(formatErrorDiagnostic("skill inventory scan failed", error));
     }
     params.ctx.hookInvocation?.assertActive();
 
+    const visibleSkills = inventory?.skills ?? [];
     let nameCandidates: SkillNameCandidate[] = [];
     let matchedTokens: string[] = [];
     let fallbackReason: SkillCandidatePoolFallbackReason | undefined;
@@ -214,7 +215,7 @@ export function createRoutingPipeline({
 
     try {
       const nameMatchResult = matchAvailableSkillNamesWithTokens({
-        skills: visibleSkills ?? [],
+        skills: visibleSkills,
         input: params.latestUserMessage,
         options: params.refreshedConfig.skills.search.nameMatch,
       });
@@ -263,7 +264,7 @@ export function createRoutingPipeline({
       let hits: { id: string; semanticScore: number | null }[] = [];
       let timer: ReturnType<typeof setTimeout> | undefined;
       try {
-        if (!visibleSkills) {
+        if (!inventory?.complete) {
           fallbackReason = "retrieval-unavailable";
           searchError = "visible skill catalog unavailable";
           return;
@@ -365,7 +366,7 @@ export function createRoutingPipeline({
     await searchSkills();
 
     return {
-      visibleSkills: visibleSkills ?? [],
+      visibleSkills,
       nameCandidates,
       retrievalCandidates,
       retrievalSemanticScores,

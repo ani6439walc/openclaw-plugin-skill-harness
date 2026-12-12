@@ -2,6 +2,7 @@ import { DEFAULT_SKILL_SEARCH, resolveConfig } from "../config.js";
 import { createServer, type Server } from "node:http";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
+import { promises as fs } from "node:fs";
 import { stat } from "node:fs/promises";
 import {
   mkdtemp,
@@ -11,13 +12,13 @@ import {
   rm,
   writeFile,
 } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import os, { tmpdir } from "node:os";
 import { scheduler } from "node:timers/promises";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createStore, type QMDStore, type StoreOptions } from "@wei840222/qmd";
 import { ctx, fixture as promptFixture } from "../hooks/prompt.test-helper.js";
-import * as skillInventory from "../skills/index.js";
+import { clearSkillIndexCache } from "../skills/index.js";
 import type { AvailableSkill } from "../skills/types.js";
 import type { ResolvedQmdConfig } from "../types.js";
 import { createSkillQmdIndex } from "./skill-index.js";
@@ -492,16 +493,11 @@ describe("createSkillQmdIndex real QMD integration", () => {
     }
   });
 
-  it("keeps the published mapping when prompt routing cannot read the skill catalog", async () => {
+  it("keeps the published mapping through a scanner EIO and recovers body-only routing", async () => {
     const fixture = await createEmbeddingFixture();
     const dataRoot = await mkdtemp(path.join(tmpdir(), "qmd-routing-catalog-"));
     roots.push(dataRoot);
     const query = "copperfieldmarker";
-    const skill = await createSkill({
-      name: "fixture",
-      description: "Fixture skill.",
-      body: query,
-    });
     const index = createSkillQmdIndex({
       dataRoot,
       config: () => configFor(fixture.baseUrl),
@@ -518,6 +514,21 @@ describe("createSkillQmdIndex real QMD integration", () => {
       },
     });
     const routing = promptFixture(dataRoot);
+    const skillRoot = path.join(dataRoot, "workspace", "skills");
+    const location = path.join(skillRoot, "fixture", "SKILL.md");
+    const skill = { name: "fixture", description: "Fixture skill.", location };
+    await writeFile(
+      location,
+      `---
+name: fixture
+description: Fixture skill.
+---
+
+${query}
+`,
+    );
+    vi.spyOn(os, "homedir").mockReturnValue(path.join(dataRoot, "home"));
+    clearSkillIndexCache();
     routing.getWorkingSetSkills.mockResolvedValue([]);
     routing.setConfig(
       resolveConfig({
@@ -539,10 +550,17 @@ describe("createSkillQmdIndex real QMD integration", () => {
         "main.json",
       );
       const mapping = await readFile(mappingPath, "utf8");
-      const inventory = vi
-        .spyOn(skillInventory, "listAvailableSkills")
-        .mockRejectedValueOnce(new Error("temporary catalog read failure"))
-        .mockResolvedValue([skill]);
+      expect(JSON.parse(mapping).allowedSkillNames).toEqual(["fixture"]);
+      const readDirectory = fs.readdir;
+      let scanAttempts = 0;
+      const scan = vi.spyOn(fs, "readdir").mockImplementation((...args) => {
+        if (args[0] === skillRoot && ++scanAttempts === 1) {
+          return Promise.reject(
+            Object.assign(new Error("temporary I/O failure"), { code: "EIO" }),
+          );
+        }
+        return Reflect.apply(readDirectory, fs, args);
+      });
       const event = {
         prompt: query,
         messages: [{ role: "user", content: query }],
@@ -552,7 +570,7 @@ describe("createSkillQmdIndex real QMD integration", () => {
         { ...event, currentUserMessageId: "catalog-failure" },
         ctx,
       );
-      expect(inventory).toHaveBeenCalledTimes(1);
+      expect(scanAttempts).toBe(1);
       expect(routing.search).not.toHaveBeenCalled();
       expect(routing.selector).not.toHaveBeenCalled();
       expect(await readFile(mappingPath, "utf8")).toBe(mapping);
@@ -561,6 +579,8 @@ describe("createSkillQmdIndex real QMD integration", () => {
         { ...event, currentUserMessageId: "catalog-recovery" },
         { ...ctx, runId: "catalog-recovery" },
       );
+      expect(scan).toHaveBeenCalled();
+      expect(scanAttempts).toBe(2);
       expect(routing.search).toHaveBeenCalledTimes(1);
       expect(await routing.search.mock.results[0].value).toMatchObject([
         { name: "fixture", evidence: [{ collection: "skill-body" }] },

@@ -22,7 +22,7 @@ import { TurnAssociationRegistry } from "./hooks/turn-associations.js";
 import { createReviewToolRegistry } from "./review/tool-bindings.js";
 import { createBackgroundRunner } from "./subagent-runtime.js";
 import { createHookHandlers, type HookDeps } from "./hooks/index.js";
-import { listAvailableSkills, registerSkillTools } from "./skills/index.js";
+import { registerSkillTools, scanAvailableSkills } from "./skills/index.js";
 import { ensureKnownRelationSources } from "./skills/relation-sources.js";
 import {
   resolveOpenClawBundledSkillsDir,
@@ -240,14 +240,14 @@ export function createPlugin(
               activeAgentIds()?.includes(normalizedAgentId) === false
             )
               return;
-            const skills = await listAvailableSkills({
+            const { skills, complete } = await scanAvailableSkills({
               api: runtimeConfigApi,
               usageStats: {},
               agentId: normalizedAgentId,
               nativeBundledSkillsDir: resolvedNativeBundledSkillsDir,
               sharedRoots: config.skills.sharedRoots,
             });
-            if (disposed) return;
+            if (disposed || !complete) return;
             if (
               automatic &&
               activeAgentIds()?.includes(normalizedAgentId) === false

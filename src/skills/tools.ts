@@ -4,7 +4,7 @@ import {
   type ReviewToolRegistry,
 } from "../review/tool-bindings.js";
 import type { OpenClawPluginApi } from "../api.js";
-import { listAvailableSkills } from "./indexer.js";
+import { listAvailableSkills, scanAvailableSkills } from "./indexer.js";
 import { readAvailableSkill } from "./files.js";
 import { relatedSkillsBySkillName } from "./related.js";
 import { skillSourcePriority } from "./types.js";
@@ -262,15 +262,17 @@ export function registerSkillTools(
 
               const config =
                 options.getSearchConfig?.() ?? DEFAULT_SKILL_SEARCH;
-              const inventory = await listAvailableSkills({
-                api,
-                agentId,
-                bundledSkillsDir: options.bundledSkillsDir,
-                nativeBundledSkillsDir: await options.nativeBundledSkillsDir,
-                sharedRoots: options.getSharedRoots?.(),
-                homeDir: options.homeDir,
-                usageStats: {},
-              });
+              const { skills: inventory, complete } = await scanAvailableSkills(
+                {
+                  api,
+                  agentId,
+                  bundledSkillsDir: options.bundledSkillsDir,
+                  nativeBundledSkillsDir: await options.nativeBundledSkillsDir,
+                  sharedRoots: options.getSharedRoots?.(),
+                  homeDir: options.homeDir,
+                  usageStats: {},
+                },
+              );
               const { candidates: nameCandidates, matchedTokens } =
                 matchAvailableSkillNamesWithTokens({
                   skills: inventory,
@@ -279,22 +281,23 @@ export function registerSkillTools(
                 });
 
               const index = options.qmdSkillIndex;
-              if (index?.getStatus(agentId) === "idle") {
+              if (complete && index?.getStatus(agentId) === "idle") {
                 options.scheduleSkillSearchIndex?.(agentId);
               }
               const hits =
-                index &&
-                (await searchSkillIndex(
-                  index,
-                  {
-                    agentId,
-                    query,
-                    limit,
-                    includeEvidence: showEvidence,
-                    visibleSkills: inventory,
-                  },
-                  { candidateTokens: matchedTokens },
-                ));
+                complete && index
+                  ? await searchSkillIndex(
+                      index,
+                      {
+                        agentId,
+                        query,
+                        limit,
+                        includeEvidence: showEvidence,
+                        visibleSkills: inventory,
+                      },
+                      { candidateTokens: matchedTokens },
+                    )
+                  : undefined;
               if (hits === undefined && nameCandidates.length === 0) {
                 return jsonToolResult({
                   success: false,

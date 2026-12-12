@@ -2070,6 +2070,187 @@ describe("createSkillQmdIndex", () => {
   });
 });
 
+describe("qmd catalog retries without periodic refresh", () => {
+  async function setup(stores: QMDStore[]) {
+    const root = await mkdtemp(path.join(tmpdir(), "qmd-catalog-retries-"));
+    roots.push(root);
+    const [a, b] = await Promise.all(
+      ["alpha", "beta"].map((name) =>
+        createSkillFixture({ name, description: name, body: "body" }),
+      ),
+    );
+    type Timer = { dueAt: number; run: () => void };
+    const timers = new Set<Timer>();
+    const owner = new AsyncLocalStorage<"index">();
+    const index = createSkillQmdIndex({
+      dataRoot: root,
+      config: () => ({ ...qmdConfig, indexRefreshIntervalSeconds: 0 }),
+      createStore: async () => {
+        const store = stores.shift();
+        if (!store) throw new Error("Unexpected QMD store open");
+        return store;
+      },
+      runInBackgroundContext: (run) => owner.run("index", run),
+      nowMs: () => nowMs,
+      setTimer: (run, delayMs) => {
+        expect(owner.getStore()).toBe("index");
+        const timer = { dueAt: nowMs + delayMs, run };
+        timers.add(timer);
+        return timer;
+      },
+      clearTimer: (timer) => {
+        timers.delete(timer as Timer);
+      },
+    });
+    const catalog = path.join(root, "qmd", "skills");
+    return {
+      index,
+      timers,
+      schedule: (skill: AvailableSkill) =>
+        scheduleSkills(index, "main", [skill]),
+      mapping: async () =>
+        JSON.parse(
+          await readFile(path.join(catalog, "agents", "main.json"), "utf8"),
+        ) as {
+          fingerprint: string;
+          allowedSkillNames: string[];
+        },
+      leases: (fingerprint: string) =>
+        readdir(path.join(catalog, "leases", fingerprint)),
+      async advanceTo(time: number) {
+        nowMs = time;
+        for (const timer of timers) {
+          if (timer.dueAt > time) continue;
+          timers.delete(timer);
+          await timer.run();
+        }
+      },
+      a: a!,
+      b: b!,
+    };
+  }
+
+  it("holds the lease on a failed close and releases it after the idle retry", async () => {
+    const close = vi
+      .fn()
+      .mockResolvedValue(undefined)
+      .mockRejectedValueOnce(new Error("temporary close failure"));
+    const f = await setup([
+      createStoreDouble({ close }),
+      createStoreDouble({}),
+    ]);
+    try {
+      f.schedule(f.a);
+      await waitFor(
+        () => f.index.getStatus("main") === "ready",
+        "catalog A not published",
+      );
+      const { fingerprint } = await f.mapping();
+      f.schedule(f.b);
+      await waitFor(
+        () => f.timers.size === 1 && f.index.getStatus("main") === "ready",
+        "retirement retry not armed",
+      );
+      expect(close).toHaveBeenCalledTimes(1);
+      expect(await f.leases(fingerprint)).toHaveLength(1);
+
+      const deadline = [...f.timers][0]!.dueAt;
+      await f.advanceTo(deadline - 1);
+      expect(close).toHaveBeenCalledTimes(1);
+      await f.advanceTo(deadline);
+      expect(close).toHaveBeenCalledTimes(2);
+      expect(await f.leases(fingerprint)).toHaveLength(0);
+    } finally {
+      await f.index.close();
+      expect(f.timers.size).toBe(0);
+    }
+  });
+
+  it("cancels retirement when an agent references the catalog again", async () => {
+    const close = vi
+      .fn()
+      .mockResolvedValue(undefined)
+      .mockRejectedValueOnce(new Error("temporary close failure"));
+    const f = await setup([
+      createStoreDouble({ close }),
+      createStoreDouble({}),
+    ]);
+    try {
+      f.schedule(f.a);
+      await waitFor(
+        () => f.index.getStatus("main") === "ready",
+        "catalog A not published",
+      );
+      const { fingerprint } = await f.mapping();
+      f.schedule(f.b);
+      await waitFor(
+        () => f.timers.size === 1 && f.index.getStatus("main") === "ready",
+        "retirement retry not armed",
+      );
+      const deadline = [...f.timers][0]!.dueAt;
+
+      f.schedule(f.a);
+      await waitFor(
+        () => f.timers.size === 0 && f.index.getStatus("main") === "ready",
+        "catalog A was not referenced again",
+      );
+      expect((await f.mapping()).fingerprint).toBe(fingerprint);
+      await f.advanceTo(deadline);
+      expect(close).toHaveBeenCalledOnce();
+      expect(await f.leases(fingerprint)).toHaveLength(1);
+    } finally {
+      await f.index.close();
+      expect(f.timers.size).toBe(0);
+    }
+  });
+
+  it("rearms catalog A for its original deadline after switching A to B to A", async () => {
+    const update = vi
+      .fn()
+      .mockResolvedValue({})
+      .mockRejectedValueOnce(new Error("temporary update failure"));
+    const f = await setup([
+      createStoreDouble({ update }),
+      createStoreDouble({}),
+      createStoreDouble({ update }),
+    ]);
+    try {
+      f.schedule(f.a);
+      await waitFor(
+        () => f.timers.size === 1 && f.index.getStatus("main") === "failed",
+        "catalog A retry not armed",
+      );
+      const original = [...f.timers][0]!;
+      f.schedule(f.b);
+      await waitFor(
+        () => f.timers.size === 0 && f.index.getStatus("main") === "ready",
+        "catalog B not published",
+      );
+      expect((await f.mapping()).allowedSkillNames).toEqual(["beta"]);
+
+      await f.advanceTo(original.dueAt - 1_000);
+      f.schedule(f.a);
+      await waitFor(
+        () => f.timers.size === 1,
+        "returning catalog A did not rearm its retry",
+      );
+      expect([...f.timers][0]).not.toBe(original);
+      expect([...f.timers][0]!.dueAt).toBe(original.dueAt);
+      await f.advanceTo(original.dueAt - 1);
+      expect(update).toHaveBeenCalledTimes(1);
+      expect(f.index.getStatus("main")).toBe("failed");
+
+      await f.advanceTo(original.dueAt);
+      expect(update).toHaveBeenCalledTimes(2);
+      expect(f.index.getStatus("main")).toBe("ready");
+      expect((await f.mapping()).allowedSkillNames).toEqual(["alpha"]);
+    } finally {
+      await f.index.close();
+      expect(f.timers.size).toBe(0);
+    }
+  });
+});
+
 describe("qmd skill connection lifecycle", () => {
   function deferred<T>() {
     let resolve!: (value: T) => void;
