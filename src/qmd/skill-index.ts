@@ -24,6 +24,7 @@ import {
 } from "./provider-resolver.js";
 import { weightedReciprocalRankFusion } from "./rrf.js";
 import { createSkillIndexGc } from "./skill-index-gc.js";
+import { updateIndexInWorker } from "./index-update.js";
 import {
   catalogSignature,
   skillsForCatalog,
@@ -1404,7 +1405,15 @@ export function createSkillQmdIndex(params: {
           const { store } = lease;
           try {
             phase = "update";
-            await store.update();
+            if (params.createStore) {
+              // Injected stores own their update behavior and may not be file-backed.
+              await store.update();
+            } else {
+              await updateIndexInWorker({
+                dbPath: state.databasePath,
+                collections: skillSnapshotCollections(state.docsRoot),
+              });
+            }
             if (closed) return true;
             state.usable = true;
             phase = "mapping";
