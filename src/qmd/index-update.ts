@@ -3,6 +3,7 @@ import { Worker } from "node:worker_threads";
 import type { CollectionConfig } from "@wei840222/qmd";
 
 const WORKER_EXIT_GRACE_MS = 1_000;
+const WORKER_SHUTDOWN_GRACE_MS = 15_000;
 const WORKER_ENV_KEYS = [
   "PATH",
   "HOME",
@@ -24,11 +25,17 @@ export interface IndexUpdate {
 // The caller holds the build lock and store lease until the worker exits.
 export async function updateIndexInWorker(
   input: IndexUpdate,
-  signal?: AbortSignal,
+  {
+    signal,
+    shutdownSignal,
+  }: {
+    signal?: AbortSignal;
+    shutdownSignal?: AbortSignal;
+  } = {},
 ): Promise<void> {
   const abortError = () =>
     new DOMException("QMD index update aborted", "AbortError");
-  if (signal?.aborted) throw abortError();
+  if (signal?.aborted || shutdownSignal?.aborted) throw abortError();
 
   const env: NodeJS.ProcessEnv = {};
   for (const key of WORKER_ENV_KEYS) {
@@ -47,10 +54,13 @@ export async function updateIndexInWorker(
   await new Promise<void>((resolve, reject) => {
     let updated = false;
     let terminating = false;
+    let cancelled = false;
     let exitTimer: NodeJS.Timeout | undefined;
+    let shutdownTimer: NodeJS.Timeout | undefined;
     let failure: Error | undefined;
     const terminate = () => {
       clearTimeout(exitTimer);
+      clearTimeout(shutdownTimer);
       if (terminating) return;
       terminating = true;
       void worker.terminate();
@@ -65,17 +75,29 @@ export async function updateIndexInWorker(
       failure =
         error instanceof Error ? error : new Error("QMD index worker failed");
     };
-    const abortListener = signal && addAbortListener(signal, terminate);
+    const abort = () => {
+      cancelled = true;
+      terminate();
+    };
+    const abortListener = signal && addAbortListener(signal, abort);
+    const shutdownListener =
+      shutdownSignal &&
+      addAbortListener(shutdownSignal, () => {
+        shutdownTimer = setTimeout(abort, WORKER_SHUTDOWN_GRACE_MS);
+        shutdownTimer.unref();
+      });
     worker.on("message", onMessage);
     worker.once("error", onError);
     worker.once("exit", (code) => {
       abortListener?.[Symbol.dispose]();
+      shutdownListener?.[Symbol.dispose]();
       clearTimeout(exitTimer);
+      clearTimeout(shutdownTimer);
       worker.off("message", onMessage);
       worker.off("error", onError);
-      if (signal?.aborted) reject(abortError());
+      if (cancelled) reject(abortError());
       else if (failure) reject(failure);
-      else if (terminating && code !== 0)
+      else if (terminating)
         reject(
           new Error("QMD index worker did not exit within the grace period"),
         );

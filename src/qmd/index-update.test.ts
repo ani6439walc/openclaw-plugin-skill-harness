@@ -27,6 +27,7 @@ function mockWorker() {
 
 afterEach(() => {
   workerConstructor.mockClear();
+  vi.restoreAllMocks();
   vi.unstubAllEnvs();
   if (vi.isFakeTimers()) {
     const timers = vi.getTimerCount();
@@ -35,14 +36,19 @@ afterEach(() => {
   }
 });
 
-it("rejects a pre-aborted update before spawning a worker", async () => {
-  const signal = AbortSignal.abort(new Error("caller cancelled"));
-  await expect(updateIndexInWorker(input, signal)).rejects.toMatchObject({
-    name: "AbortError",
-  });
-  expect(workerConstructor).not.toHaveBeenCalled();
-  expect(getEventListeners(signal, "abort")).toHaveLength(0);
-});
+it.each(["signal", "shutdownSignal"] as const)(
+  "rejects pre-aborted %s before spawning a worker",
+  async (kind) => {
+    const signal = AbortSignal.abort(new Error("caller cancelled"));
+    await expect(
+      updateIndexInWorker(input, { [kind]: signal }),
+    ).rejects.toMatchObject({
+      name: "AbortError",
+    });
+    expect(workerConstructor).not.toHaveBeenCalled();
+    expect(getEventListeners(signal, "abort")).toHaveLength(0);
+  },
+);
 
 it.each([false, true])(
   "aborts an in-flight worker and waits for exit (updated=%s)",
@@ -51,7 +57,7 @@ it.each([false, true])(
     const worker = mockWorker();
     const controller = new AbortController();
     const { signal } = controller;
-    const update = updateIndexInWorker(input, signal);
+    const update = updateIndexInWorker(input, { signal });
     const settled = vi.fn();
     void update.then(settled, settled);
     expect(getEventListeners(signal, "abort")).toHaveLength(1);
@@ -71,11 +77,43 @@ it.each([false, true])(
   },
 );
 
+it.each([false, true])(
+  "gives a draining worker 15 seconds to finish (exceeds grace=%s)",
+  async (exceedsGrace) => {
+    vi.useFakeTimers();
+    const setTimer = vi.spyOn(globalThis, "setTimeout");
+    const worker = mockWorker();
+    const controller = new AbortController();
+    const update = updateIndexInWorker(input, {
+      shutdownSignal: controller.signal,
+    });
+    const result = update.catch((error: unknown) => error);
+    controller.abort();
+    expect(setTimer.mock.results[0]?.value.hasRef()).toBe(false);
+    await vi.advanceTimersByTimeAsync(14_999);
+    expect(worker.terminate).not.toHaveBeenCalled();
+    if (exceedsGrace) {
+      await vi.advanceTimersByTimeAsync(1);
+      expect(worker.terminate).toHaveBeenCalledOnce();
+      worker.emit("message", "updated");
+      worker.emit("exit", 0);
+      expect(await result).toMatchObject({ name: "AbortError" });
+    } else {
+      worker.emit("message", "updated");
+      worker.emit("exit", 0);
+      await expect(result).resolves.toBeUndefined();
+    }
+    expect(vi.getTimerCount()).toBe(0);
+    expect(getEventListeners(controller.signal, "abort")).toHaveLength(0);
+    expect(worker.eventNames()).toEqual([]);
+  },
+);
+
 it("terminates a worker that lingers after reporting an update", async () => {
   vi.useFakeTimers();
   const worker = mockWorker();
   const controller = new AbortController();
-  const update = updateIndexInWorker(input, controller.signal);
+  const update = updateIndexInWorker(input, { signal: controller.signal });
   const settled = vi.fn();
   void update.then(settled, settled);
   worker.emit("message", "updated");
@@ -95,11 +133,13 @@ it.each([undefined, new Error("worker failed")])(
   "cleans up the grace timer and abort listener on exit (error=%s)",
   async (error) => {
     vi.useFakeTimers();
+    const setTimer = vi.spyOn(globalThis, "setTimeout");
     const worker = mockWorker();
     const controller = new AbortController();
-    const update = updateIndexInWorker(input, controller.signal);
+    const update = updateIndexInWorker(input, { signal: controller.signal });
     worker.emit("message", "updated");
     expect(vi.getTimerCount()).toBe(1);
+    expect(setTimer.mock.results[0]?.value.hasRef()).toBe(false);
     if (error) worker.emit("error", error);
     worker.emit("exit", error ? 1 : 0);
 
@@ -107,31 +147,66 @@ it.each([undefined, new Error("worker failed")])(
     else await expect(update).resolves.toBeUndefined();
     expect(getEventListeners(controller.signal, "abort")).toHaveLength(0);
     expect(worker.eventNames()).toEqual([]);
+    expect(vi.getTimerCount()).toBe(0);
     controller.abort();
     expect(worker.terminate).not.toHaveBeenCalled();
   },
 );
 
-it.each([undefined, new Error("original update failure")])(
-  "propagates the first failure when store.close also fails (update error=%s)",
-  async (updateError) => {
-    const closeError = new Error("secondary close failure");
+it.each([
+  { state: "ready" },
+  { state: "unavailable" },
+  {
+    state: "building",
+    lexicalError: "QMD lexical index incomplete (building)",
+  },
+  { state: "dirty", lexicalError: "QMD lexical index incomplete (dirty)" },
+  { state: "ready", closeError: new Error("secondary close failure") },
+  {
+    state: "ready",
+    updateError: new Error("original update failure"),
+    closeError: new Error("secondary close failure"),
+  },
+])(
+  "checks completion, closes the store, and preserves the first failure (%j)",
+  async ({ state, updateError, closeError, lexicalError }) => {
     const store = {
       update: updateError
         ? vi.fn().mockRejectedValue(updateError)
         : vi.fn().mockResolvedValue(undefined),
-      close: vi.fn().mockRejectedValue(closeError),
+      close: closeError
+        ? vi.fn().mockRejectedValue(closeError)
+        : vi.fn().mockResolvedValue(undefined),
+      getStatus: async () => ({
+        diagnostics: {
+          lexical: {
+            state,
+            channels: { char: "ready", word: "ready", bigram: "ready" },
+          },
+        },
+      }),
     };
     const parentPort = { postMessage: vi.fn(), close: vi.fn() };
     vi.doMock("@wei840222/qmd", () => ({ createStore: async () => store }));
     vi.doMock("node:worker_threads", () => ({ parentPort, workerData: input }));
     vi.resetModules();
     try {
-      await expect(import("./index-update-worker.js")).rejects.toBe(
-        updateError ?? closeError,
-      );
+      const module = import("./index-update-worker.js");
+      if (updateError || closeError)
+        await expect(module).rejects.toBe(updateError ?? closeError);
+      else if (lexicalError) await expect(module).rejects.toThrow(lexicalError);
+      else await module;
       expect(store.close).toHaveBeenCalledOnce();
-      expect(parentPort.postMessage).not.toHaveBeenCalled();
+      if (updateError || closeError || lexicalError) {
+        expect(parentPort.postMessage).not.toHaveBeenCalled();
+      } else {
+        expect(parentPort.postMessage).toHaveBeenCalledExactlyOnceWith(
+          "updated",
+        );
+        expect(store.close).toHaveBeenCalledBefore(parentPort.postMessage);
+        expect(parentPort.close).toHaveBeenCalledOnce();
+        expect(parentPort.postMessage).toHaveBeenCalledBefore(parentPort.close);
+      }
     } finally {
       vi.doUnmock("@wei840222/qmd");
       vi.doUnmock("node:worker_threads");

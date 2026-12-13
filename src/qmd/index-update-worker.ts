@@ -7,6 +7,20 @@ const { dbPath, collections } = workerData as IndexUpdate;
 const store = await createStore({ dbPath, config: { collections } });
 try {
   await store.update();
+  const lexical = (await store.getStatus()).diagnostics?.lexical;
+  // QMD's update() can return while a CJK rebuild is owned by another writer.
+  if (
+    !lexical ||
+    !["ready", "unavailable"].includes(lexical.state) ||
+    lexical.channels.char !== "ready" ||
+    (lexical.state === "ready" &&
+      (lexical.channels.word !== "ready" ||
+        lexical.channels.bigram !== "ready"))
+  ) {
+    throw new Error(
+      `QMD lexical index incomplete (${lexical?.state ?? "unknown"})`,
+    );
+  }
 } catch (error) {
   try {
     await store.close();
