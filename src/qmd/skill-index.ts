@@ -594,6 +594,8 @@ export function createSkillQmdIndex(params: {
     }
   };
   const agents = new Map<string, AgentIndexState>();
+  const refreshController = new AbortController();
+  const refreshSignal = refreshController.signal;
   let admissionStopped = false;
   let closed = false;
   const indexes = new Map<string, SharedIndexState>();
@@ -1312,10 +1314,11 @@ export function createSkillQmdIndex(params: {
   }
 
   async function refreshIndex(state: SharedIndexState): Promise<void> {
+    if (admissionStopped) return;
     clearRetryTimer(state);
     if (!state.store) state.status = "building";
     if (!(await pinState(state, true))) {
-      if (!closed)
+      if (!admissionStopped)
         recordRefreshProblem(
           state,
           Object.assign(new Error("qmd skill catalog is busy"), {
@@ -1329,7 +1332,7 @@ export function createSkillQmdIndex(params: {
     const locked = await withFileLock(
       state.root,
       async () => {
-        if (closed) return true;
+        if (admissionStopped) return true;
         try {
           phase = "snapshot";
           await fs.mkdir(state.root, { recursive: true });
@@ -1357,7 +1360,7 @@ export function createSkillQmdIndex(params: {
             metadata?.ready &&
             metadata.signature === signature
           ) {
-            if (closed) return true;
+            if (admissionStopped) return true;
             if (
               !sameMembers(
                 new Map(Object.entries(metadata.agents)),
@@ -1379,7 +1382,7 @@ export function createSkillQmdIndex(params: {
             state.status = "ready";
             return true;
           }
-          if (closed) return true;
+          if (admissionStopped) return true;
           // Claim the sources before touching docs so a failed update cannot
           // make the same fingerprint available to a conflicting writer.
           writeSnapshotMetadata(state.root, {
@@ -1393,10 +1396,11 @@ export function createSkillQmdIndex(params: {
             docsRoot: state.docsRoot,
             skills,
           });
+          if (admissionStopped) return true;
           phase = "store-open";
           const lease = await acquireStore(state);
           if (!lease) {
-            if (!closed)
+            if (!admissionStopped)
               throw (
                 state.lastRefreshError ?? new Error("QMD store unavailable")
               );
@@ -1404,22 +1408,26 @@ export function createSkillQmdIndex(params: {
           }
           const { store } = lease;
           try {
+            if (admissionStopped) return true;
             phase = "update";
             if (params.createStore) {
               // Injected stores own their update behavior and may not be file-backed.
               await store.update();
             } else {
-              await updateIndexInWorker({
-                dbPath: state.databasePath,
-                collections: skillSnapshotCollections(state.docsRoot),
-              });
+              await updateIndexInWorker(
+                {
+                  dbPath: state.databasePath,
+                  collections: skillSnapshotCollections(state.docsRoot),
+                },
+                refreshSignal,
+              );
             }
-            if (closed) return true;
+            if (admissionStopped) return true;
             state.usable = true;
             phase = "mapping";
             await bindAgents(state, snapshotAgents);
             state.status = "ready";
-            if (closed) return true;
+            if (admissionStopped) return true;
             phase = "embed";
             const embedResult = await store.embed(
               state.forceEmbeddingRebuild ? { force: true } : undefined,
@@ -1455,13 +1463,15 @@ export function createSkillQmdIndex(params: {
             lease.release();
           }
         } catch (error) {
-          recordRefreshProblem(state, error, phase);
+          if (!admissionStopped) recordRefreshProblem(state, error, phase);
         }
         return true;
       },
-      { maxWaitMs: 30 * 60 * 1000 },
-    );
-    if (locked === undefined) {
+      { maxWaitMs: 30 * 60 * 1000, signal: refreshSignal },
+    ).catch((error: unknown) => {
+      if (!refreshSignal.aborted || error !== refreshSignal.reason) throw error;
+    });
+    if (locked === undefined && !admissionStopped) {
       recordRefreshProblem(
         state,
         Object.assign(new Error("skill index refresh lock is busy"), {
@@ -1504,7 +1514,11 @@ export function createSkillQmdIndex(params: {
           // Recheck under the build lock and keep refresh error handling centralized.
         }
         await refreshIndex(state);
-      } while (!closed && state.agentIds.size && revision !== state.revision);
+      } while (
+        !admissionStopped &&
+        state.agentIds.size &&
+        revision !== state.revision
+      );
     });
     state.refreshing = refreshing;
     void refreshing.then(() => {
@@ -1579,6 +1593,7 @@ export function createSkillQmdIndex(params: {
 
   function stopAdmission(): void {
     admissionStopped = true;
+    refreshController.abort();
     for (const state of indexes.values()) {
       clearRetryTimer(state);
       clearRetirementRetry(state);

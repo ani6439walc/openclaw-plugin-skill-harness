@@ -18,10 +18,14 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createStore, type QMDStore, type StoreOptions } from "@wei840222/qmd";
 import { ctx, fixture as promptFixture } from "../hooks/prompt.test-helper.js";
+import { withFileLock } from "../file-utils.js";
 import { clearSkillIndexCache } from "../skills/index.js";
 import type { AvailableSkill } from "../skills/types.js";
 import type { ResolvedQmdConfig } from "../types.js";
+import { updateIndexInWorker } from "./index-update.js";
 import { createSkillQmdIndex } from "./skill-index.js";
+
+vi.mock("./index-update.js", { spy: true });
 
 const roots: string[] = [];
 const servers: Server[] = [];
@@ -208,6 +212,53 @@ async function waitUntil(
 function flattenedInputs(fixture: EmbeddingFixture, from = 0): string[] {
   return fixture.inputs.slice(from).flat();
 }
+
+it.each(["stopAdmission", "close"] as const)(
+  "%s aborts a lexical refresh and waits for the worker before releasing the build lock",
+  async (stop) => {
+    const dataRoot = await mkdtemp(path.join(tmpdir(), "qmd-skill-abort-"));
+    roots.push(dataRoot);
+    const started = Promise.withResolvers<{
+      root: string;
+      signal: AbortSignal;
+    }>();
+    const finishWorker = Promise.withResolvers<void>();
+    vi.mocked(updateIndexInWorker).mockImplementationOnce(
+      async ({ dbPath }, signal) => {
+        if (!signal) {
+          started.reject(new Error("missing index cancellation signal"));
+          return;
+        }
+        started.resolve({ root: path.dirname(dbPath), signal });
+        await finishWorker.promise;
+        signal.throwIfAborted();
+      },
+    );
+    const index = createSkillQmdIndex({
+      dataRoot,
+      config: () => configFor("https://embedding.example.test"),
+    });
+    let closing: Promise<void> | undefined;
+    try {
+      index.schedule("main", { skills: [], sourceRoots: ["/fixture"] });
+      const { root, signal } = await started.promise;
+      if (stop === "close") closing = index.close();
+      else index.stopAdmission();
+      expect(signal.aborted).toBe(true);
+      expect(
+        await withFileLock(root, async () => true, { maxWaitMs: 0 }),
+      ).toBeUndefined();
+      finishWorker.resolve();
+      await (closing ??= index.close());
+      expect(await withFileLock(root, async () => true, { maxWaitMs: 0 })).toBe(
+        true,
+      );
+    } finally {
+      finishWorker.resolve();
+      await (closing ?? index.close());
+    }
+  },
+);
 
 describe("QMD vector layout upgrade", () => {
   it("converts a persisted skill index on writable open without reembedding", async () => {
