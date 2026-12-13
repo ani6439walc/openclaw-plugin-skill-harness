@@ -71,8 +71,10 @@ Keep live sessions, skill indexes, relation graphs, Review logs and statistics u
 
 `src/hooks/turn-context-registry.ts` shares the v1 registration contract with
 Context Engine and Hindsight Memory. Each contributor ID has a stack of active
-registrations. Disposal removes only the owning registration, so disposing a
-temporary instance restores the previous contributor if it is still registered.
+registrations. Disposal removes only the owning registration. Removing an entry
+below the top keeps the current contributor active. Only removing the top can
+restore the next still-registered contributor. An entry removed earlier stays
+removed when the top is later removed.
 
 The strict public manifest requires `qmd.embedding.model` and `qmd.expansion.model`. The optional `qmd.jev` object requires a nonempty `model` when supplied and accepts `baseUrl` and `apiKey`. Selection uses `routing.timeoutMs` (default 5,000 ms, host capped at 30,000 ms). Candidate searches have a separate budget and default to `qmd.timeoutMs`.
 
