@@ -69,6 +69,11 @@ hide workers from earlier fixtures that can still schedule retries.
 
 Keep live sessions, skill indexes, relation graphs, Review logs and statistics under the private plugin data root. Exclude production data from commits and packages.
 
+`src/hooks/turn-context-registry.ts` shares the v1 registration contract with
+Context Engine and Hindsight Memory. Each contributor ID has a stack of active
+registrations. Disposal removes only the owning registration, so disposing a
+temporary instance restores the previous contributor if it is still registered.
+
 The strict public manifest requires `qmd.embedding.model` and `qmd.expansion.model`. The optional `qmd.jev` object requires a nonempty `model` when supplied and accepts `baseUrl` and `apiKey`. Selection uses `routing.timeoutMs` (default 5,000 ms, host capped at 30,000 ms). Candidate searches have a separate budget and default to `qmd.timeoutMs`.
 
 The gate and selector use `api.runtime.decisions.evaluate()`. Resolve the agent's host `decisionModel`, then `agents.defaults.decisionModel`. An explicit empty or whitespace-only agent string suppresses the default and skips dynamic routing. Absent, null or non-string agent values allow inheritance. Every Decision request carries the owning `agentId` and the public batch options. Scope uses only `routing.scope.agents` and `chatTypes`. When the SDK supplies a current configuration, use that plugin object directly so removed optional fields stay removed.

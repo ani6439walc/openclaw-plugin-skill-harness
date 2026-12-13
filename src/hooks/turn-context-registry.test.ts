@@ -3,7 +3,14 @@ import {
   getOrCreateTurnContextRegistry,
   hashTurnPrompt,
   TURN_CONTEXT_REGISTRY_SYMBOL,
+  type TurnContextContributor,
 } from "./turn-context-registry.js";
+
+const make = (id: string, priority: number): TurnContextContributor => ({
+  id,
+  priority,
+  prepareTurnContext: async () => undefined,
+});
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -15,11 +22,6 @@ describe("turn context registry v1", () => {
     vi.stubGlobal(TURN_CONTEXT_REGISTRY_SYMBOL, undefined);
     const registry = getOrCreateTurnContextRegistry();
     expect(getOrCreateTurnContextRegistry()).toBe(registry);
-    const make = (id: string, priority: number) => ({
-      id,
-      priority,
-      prepareTurnContext: async () => undefined,
-    });
     const stale = registry.register(make("z", 20));
     const current = registry.register(make("z", 20));
     registry.register(make("a", 20));
@@ -31,6 +33,57 @@ describe("turn context registry v1", () => {
     const peer = { ...registry };
     vi.stubGlobal(TURN_CONTEXT_REGISTRY_SYMBOL, peer);
     expect(getOrCreateTurnContextRegistry()).toBe(peer);
+  });
+
+  it("restores the previous contributor when a temporary registration unregisters", () => {
+    vi.stubGlobal(TURN_CONTEXT_REGISTRY_SYMBOL, undefined);
+    const registry = getOrCreateTurnContextRegistry();
+    const live = make("same-id", 10);
+    const temporary = make("same-id", 20);
+    const unregisterLive = registry.register(live);
+    const unregisterTemporary = registry.register(temporary);
+
+    expect(registry.list()).toEqual([temporary]);
+    unregisterTemporary();
+    expect(registry.list()).toEqual([live]);
+    unregisterLive();
+    expect(registry.list()).toEqual([]);
+  });
+
+  it("keeps a newer contributor when an older registration unregisters twice", () => {
+    vi.stubGlobal(TURN_CONTEXT_REGISTRY_SYMBOL, undefined);
+    const registry = getOrCreateTurnContextRegistry();
+    const old = make("same-id", 10);
+    const current = make("same-id", 20);
+    const unregisterOld = registry.register(old);
+    const unregisterCurrent = registry.register(current);
+
+    unregisterOld();
+    expect(registry.list()).toEqual([current]);
+    unregisterOld();
+    expect(registry.list()).toEqual([current]);
+    unregisterCurrent();
+    expect(registry.list()).toEqual([]);
+    unregisterCurrent();
+    expect(registry.list()).toEqual([]);
+  });
+
+  it("removes a middle registration without restoring it later", () => {
+    vi.stubGlobal(TURN_CONTEXT_REGISTRY_SYMBOL, undefined);
+    const registry = getOrCreateTurnContextRegistry();
+    const first = make("same-id", 10);
+    const middle = make("same-id", 20);
+    const last = make("same-id", 30);
+    const unregisterFirst = registry.register(first);
+    const unregisterMiddle = registry.register(middle);
+    const unregisterLast = registry.register(last);
+
+    unregisterMiddle();
+    expect(registry.list()).toEqual([last]);
+    unregisterLast();
+    expect(registry.list()).toEqual([first]);
+    unregisterFirst();
+    expect(registry.list()).toEqual([]);
   });
 
   it("fences run aliases, fallback hashes, lookup windows, clearing and FIFO capacity", () => {
