@@ -17,6 +17,20 @@ This repository packages the `skill-harness` OpenClaw plugin. The SDK entry and 
 | `src/skills/relation-graph.ts`, `relation-sources.ts`, `related.ts`                | Graph replay, stable identities and bounded relation expansion.                |
 | `src/session/`, `src/stats/`, `src/review/`                                        | Session evidence, skill usage and background relation Review.                  |
 
+## Upstream tracking & provenance
+
+Skill Harness is an original standalone plugin with no upstream plugin fork.
+Its managed QMD indexes use the project-maintained `@wei840222/qmd` package
+from Gitea `wei840222/qmd`, pinned to `2026.11.10` in `package.json`.
+
+1. On each OpenClaw or Skill Harness upgrade, check `@wei840222/qmd` and its
+   source repository for new package versions or commits.
+2. Review any updates against the recorded version using commit diffs or
+   changelogs.
+3. Port any new behavior or fixes this plugin needs.
+4. Update this guide's recorded QMD version or commit in the same change or PR.
+   Update the README too wherever it records that baseline.
+
 ## Build, Test, and Development Commands
 
 Use the pnpm release declared by `package.json#packageManager`. This field is the
@@ -420,14 +434,11 @@ concurrent active turns keep Review deferred cleanly.
 
 ## Documentation boundaries
 
-The private project note is `/home/wei/.openclaw/workspace/darling/projects/ai/skill-harness.md`
-(`/mnt/gdrive/Productivity/projects/ai/skill-harness.md`, also aliased at
-`~/productivity/projects/ai/skill-harness.md`). Write it for human
-readers: retain the design background, architecture diagrams, key trade-offs,
-research context, user-facing behavior and configuration, current status,
-completed milestones, and explicitly agreed next actions. Organize and explain
-these clearly rather than reducing the page to a status summary. Keep
-contributor-only source inventories, command transcripts, process IDs, detailed
+Keep the private Skill Harness project note in the operator's workspace. Write
+it for human readers and retain the design background, architecture diagrams,
+key trade-offs, research context, user-facing behavior and configuration,
+current status, completed milestones, and explicitly agreed next actions.
+Organize and explain these clearly. Keep contributor-only source inventories, command transcripts, process IDs, detailed
 audit evidence, and long deployment histories out of it.
 
 Keep coding-agent contracts here. Preserve detailed private deployment/audit
