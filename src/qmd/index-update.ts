@@ -17,14 +17,17 @@ const WORKER_ENV_KEYS = [
   "QMD_SQLITE_BUSY_TIMEOUT",
 ];
 
-export interface IndexUpdate {
+interface IndexUpdate {
   dbPath: string;
   collections: CollectionConfig["collections"];
 }
 
+export type IndexWork =
+  IndexUpdate | { dbPath: string; migrateVectorLayout: true };
+
 // The caller holds the build lock and store lease until the worker exits.
 export async function updateIndexInWorker(
-  input: IndexUpdate,
+  input: IndexWork,
   {
     signal,
     shutdownSignal,

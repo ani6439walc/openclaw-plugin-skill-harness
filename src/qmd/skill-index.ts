@@ -1,8 +1,9 @@
 import { listConfinedFiles, resolveConfinedFile } from "../skills/paths.js";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import type { Dirent } from "node:fs";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import type { createStore, QMDStore } from "@wei840222/qmd";
 import { parseInertYamlFrontmatter } from "../skills/frontmatter.js";
 import { logger } from "../api.js";
@@ -35,6 +36,7 @@ import {
   writeSnapshotMetadata,
   type SnapshotSkill,
 } from "./snapshot-metadata.js";
+import { needsVectorLayoutMigration } from "./vector-layout.js";
 
 const META_COLLECTION = "skill-meta";
 const BODY_COLLECTION = "skill-body";
@@ -50,6 +52,7 @@ type RefreshPhase =
   | "build-lock"
   | "snapshot"
   | "store-open"
+  | "vector-migration"
   | "update"
   | "mapping"
   | "embed"
@@ -527,6 +530,7 @@ type SharedIndexState = {
   store?: QMDStore;
   opening?: Promise<QMDStore | undefined>;
   connectionSignature?: string;
+  discoveryGeneration?: string | null;
   releasePin?: () => void;
   pinning?: Promise<boolean>;
   retiring?: Promise<void>;
@@ -806,7 +810,11 @@ export function createSkillQmdIndex(params: {
     ? Promise.resolve()
     : runBackgroundTask(loadExistingIndexCatalog);
 
-  type DiscoveryMapping = { fingerprint: string; names: Set<string> };
+  type DiscoveryMapping = {
+    fingerprint: string;
+    names: Set<string>;
+    lexicalGeneration: string | null;
+  };
 
   async function readDiscoveryMapping(
     agentId: string,
@@ -844,6 +852,8 @@ export function createSkillQmdIndex(params: {
       return {
         fingerprint: parsed.fingerprint,
         names: new Set(parsed.allowedSkillNames),
+        lexicalGeneration:
+          metadata?.lexicalGeneration ?? metadata?.signature ?? null,
       };
     } catch {
       return;
@@ -997,6 +1007,16 @@ export function createSkillQmdIndex(params: {
           return;
         }
         bindDiscovery(agentId, latest);
+        if (!params.createStore) {
+          // A different plugin instance or process may have published this snapshot.
+          if (
+            state.discoveryGeneration !== undefined &&
+            state.discoveryGeneration !== latest.lexicalGeneration
+          ) {
+            lease.store.internal.clearCache();
+          }
+          state.discoveryGeneration = latest.lexicalGeneration;
+        }
         transferred = true;
         return { state, lease, names: latest.names };
       } finally {
@@ -1036,6 +1056,12 @@ export function createSkillQmdIndex(params: {
 
   function waitForOperations(state: SharedIndexState): Promise<void> {
     return state.drained ?? Promise.resolve();
+  }
+
+  function nativeVectorMigrationNeeded(state: SharedIndexState): boolean {
+    if (params.createStore) return false;
+    using db = new DatabaseSync(state.databasePath, { readOnly: true });
+    return needsVectorLayoutMigration(db);
   }
 
   async function openConfiguredStore(
@@ -1120,6 +1146,7 @@ export function createSkillQmdIndex(params: {
           state.store = undefined;
           state.connectionSignature = undefined;
           if (closed) return;
+          if (!params.readOnly && nativeVectorMigrationNeeded(state)) return;
           const connection = storeConnection();
           const store = await openConfiguredStore(
             state,
@@ -1387,14 +1414,28 @@ export function createSkillQmdIndex(params: {
           const sameConnection = state.refreshedConnection
             ? state.refreshedConnection === connection
             : metadata?.connection === publicSignature;
-          if (
+          const matchingSnapshot =
             state.usable &&
             sameConnection &&
-            !state.consecutiveFailures &&
             metadata?.ready &&
-            metadata.signature === signature
+            metadata.signature === signature;
+          const migrateVectors =
+            matchingSnapshot && nativeVectorMigrationNeeded(state);
+          if (
+            matchingSnapshot &&
+            (migrateVectors || !state.consecutiveFailures)
           ) {
             if (admissionStopped) return true;
+            if (migrateVectors) {
+              phase = "vector-migration";
+              await updateIndexInWorker(
+                { dbPath: state.databasePath, migrateVectorLayout: true },
+                { shutdownSignal: refreshSignal },
+              );
+              if (admissionStopped) return true;
+              resetRetryState(state);
+            }
+            phase = "mapping";
             if (
               !sameMembers(
                 new Map(Object.entries(metadata.agents)),
@@ -1405,6 +1446,7 @@ export function createSkillQmdIndex(params: {
                 signature,
                 connection: publicSignature,
                 ready: true,
+                lexicalGeneration: metadata.lexicalGeneration,
                 agents: persistedAgents,
               });
             }
@@ -1478,11 +1520,13 @@ export function createSkillQmdIndex(params: {
               (writer = await openConfiguredStore(state, settings));
             if (admissionStopped) return true;
             phase = "mapping";
+            const lexicalGeneration = randomUUID();
             writeSnapshotMetadata(state.root, {
               signature,
               connection: publicSignature,
               ready: false,
               lexicalReady: true,
+              lexicalGeneration,
               agents: persistedAgents,
             });
             state.usable = true;
@@ -1517,6 +1561,7 @@ export function createSkillQmdIndex(params: {
                 signature,
                 connection: publicSignature,
                 ready: true,
+                lexicalGeneration,
                 agents: persistedAgents,
               });
               state.refreshSignature = signature;
@@ -1563,6 +1608,7 @@ export function createSkillQmdIndex(params: {
     const skills = state.catalog && skillsForCatalog(members, state.catalog);
     if (!skills || state.refreshSignature !== (await snapshotSignature(skills)))
       return false;
+    if (nativeVectorMigrationNeeded(state)) return false;
     state.refreshedConnection = connection.signature;
     await bindAgents(state, members);
     return true;

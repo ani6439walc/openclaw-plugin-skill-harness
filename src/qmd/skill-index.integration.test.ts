@@ -447,6 +447,64 @@ it("invalidates QMD's warm and in-flight expansions after refresh and endpoint r
   }
 });
 
+it("invalidates warm and late expansions in a separate native discovery reader", async () => {
+  const lateExpansion = Promise.withResolvers<string>();
+  const term = "lex: relevantreaderterm";
+  let holdExpansion = false;
+  const provider = await createEmbeddingFixture(() =>
+    holdExpansion ? lateExpansion.promise : term,
+  );
+  const builder = await createManagedSearchFixture(provider.baseUrl);
+  const discovery = createSkillQmdIndex({
+    dataRoot: builder.dataRoot,
+    config: () => configFor(provider.baseUrl),
+    readOnly: true,
+  });
+  const search = (query: string) =>
+    discovery.search({ agentId: "main", query: "expand: " + query, limit: 5 });
+  let pending: ReturnType<typeof search> | undefined;
+  try {
+    const warm = "separate reader warm query";
+    const inflight = "separate reader late query";
+    expect(await search(warm)).toMatchObject([{ name: "reader" }]);
+    expect(await search(warm)).toMatchObject([{ name: "reader" }]);
+    expect(provider.expansionCalls).toBe(1);
+    holdExpansion = true;
+    pending = search(inflight);
+    await waitUntil(
+      () => provider.expansionCalls === 2,
+      "discovery expansion in flight",
+    );
+
+    const original = readSnapshotMetadata(builder.root)?.signature;
+    await writeFile(
+      builder.skill.location,
+      "# relevantreaderterm\nChanged content.\n",
+    );
+    builder.schedule();
+    await waitUntil(() => {
+      const snapshot = readSnapshotMetadata(builder.root);
+      return snapshot?.ready === true && snapshot.signature !== original;
+    }, "builder publication at the existing fingerprint");
+
+    holdExpansion = false;
+    expect(await search(warm)).toMatchObject([{ name: "reader" }]);
+    expect(provider.expansionCalls).toBe(3);
+    // This older provider response finishes after the discovery reader saw the new version.
+    lateExpansion.resolve(term);
+    expect(await pending).toMatchObject([{ name: "reader" }]);
+    expect(await search(inflight)).toMatchObject([{ name: "reader" }]);
+    expect(provider.expansionCalls).toBe(4);
+    await search(inflight);
+    expect(provider.expansionCalls).toBe(4);
+  } finally {
+    lateExpansion.resolve(term);
+    await pending;
+    await discovery.close();
+    await builder.index.close();
+  }
+});
+
 it("rejects an interrupted CJK build and keeps the incomplete snapshot unavailable after reopening", async () => {
   const provider = await createEmbeddingFixture(
     () => "lex: relevantreaderterm",
@@ -522,6 +580,29 @@ it("rejects an interrupted CJK build and keeps the incomplete snapshot unavailab
     await fixture.index.close();
   }
 });
+
+function putIndexInV1Layout(store: QMDStore) {
+  const db = store.internal.db;
+  const vectors = db
+    .prepare(
+      `SELECT r.hash, r.seq, v.embedding
+     FROM vector_rows r JOIN vectors_by_collection v ON v.rowid = r.id`,
+    )
+    .all() as Array<{ hash: string; seq: number; embedding: Uint8Array }>;
+  expect(vectors.length).toBeGreaterThan(0);
+  db.exec(
+    "CREATE VIRTUAL TABLE vectors_vec USING vec0(hash_seq TEXT PRIMARY KEY, embedding float[1536] distance_metric=cosine)",
+  );
+  const insert = db.prepare(
+    "INSERT OR IGNORE INTO vectors_vec (hash_seq, embedding) VALUES (?, ?)",
+  );
+  for (const row of vectors) {
+    insert.run(`${row.hash}_${row.seq}`, row.embedding);
+  }
+  db.exec(
+    "DROP TABLE vectors_by_collection; DROP TABLE vector_rows; DROP TABLE vector_collection_ids; PRAGMA user_version = 1",
+  );
+}
 
 describe("QMD vector layout upgrade", () => {
   it("converts a persisted skill index on writable open without reembedding", async () => {
@@ -601,20 +682,7 @@ describe("QMD vector layout upgrade", () => {
     let expected: Awaited<ReturnType<typeof persisted>>;
     try {
       expected = await persisted(seed);
-      expect(expected.vectors.length).toBeGreaterThan(0);
-      const db = seed.internal.db;
-      db.exec(
-        "CREATE VIRTUAL TABLE vectors_vec USING vec0(hash_seq TEXT PRIMARY KEY, embedding float[1536] distance_metric=cosine)",
-      );
-      const insert = db.prepare(
-        "INSERT OR IGNORE INTO vectors_vec (hash_seq, embedding) VALUES (?, ?)",
-      );
-      for (const row of expected.vectors) {
-        insert.run(`${row.hash}_${row.seq}`, Buffer.from(row.embedding, "hex"));
-      }
-      db.exec(
-        "DROP TABLE vectors_by_collection; DROP TABLE vector_rows; DROP TABLE vector_collection_ids; PRAGMA user_version = 1",
-      );
+      putIndexInV1Layout(seed);
     } finally {
       await seed.close();
     }
@@ -714,6 +782,70 @@ describe("QMD vector layout upgrade", () => {
       await fresh?.close();
       await full?.close();
       await discovery.close();
+    }
+  }, 30_000);
+
+  it("migrates an unchanged v1 snapshot on native Gateway reopen and retains vector hits", async () => {
+    const provider = await createEmbeddingFixture();
+    const fixture = await createManagedSearchFixture(provider.baseUrl);
+    await fixture.index.close();
+    const seed = await createStore({ dbPath: fixture.dbPath });
+    try {
+      putIndexInV1Layout(seed);
+    } finally {
+      await seed.close();
+    }
+
+    const reopened = createSkillQmdIndex({
+      dataRoot: fixture.dataRoot,
+      config: () => configFor(provider.baseUrl),
+    });
+    const observer = await createStore({
+      dbPath: fixture.dbPath,
+      readOnly: true,
+    });
+    try {
+      const before = provider.requests.length;
+      const snapshot = readSnapshotMetadata(fixture.root);
+      const version = () =>
+        observer.internal.db.prepare("PRAGMA user_version").get()?.user_version;
+      const search = () =>
+        reopened.search({
+          agentId: "main",
+          query: "lex: vectoronlyprobe",
+          limit: 5,
+          includeEvidence: true,
+        });
+      expect(version()).toBe(1);
+      expect(await search()).toBeUndefined();
+      expect(version()).toBe(1);
+      reopened.schedule("main", { skills: [fixture.skill] });
+      await waitUntil(
+        async () =>
+          version() === 2 &&
+          (await withFileLock(fixture.root, async () => true, {
+            maxWaitMs: 0,
+          })) === true,
+        "native v1 migration completed under the build lock",
+      );
+      expect(provider.requests).toHaveLength(before);
+      expect(readSnapshotMetadata(fixture.root)).toEqual(snapshot);
+      expect(await search()).toMatchObject([
+        {
+          name: "reader",
+          evidence: expect.arrayContaining([
+            expect.objectContaining({
+              explain: expect.objectContaining({
+                vectorScores: [expect.any(Number)],
+                ftsScores: [],
+              }),
+            }),
+          ]),
+        },
+      ]);
+    } finally {
+      await observer.close();
+      await reopened.close();
     }
   }, 30_000);
 });
