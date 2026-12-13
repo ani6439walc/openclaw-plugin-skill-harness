@@ -1,8 +1,9 @@
 import { listConfinedFiles, resolveConfinedFile } from "../skills/paths.js";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import type { Dirent } from "node:fs";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import type { createStore, QMDStore } from "@wei840222/qmd";
 import { parseInertYamlFrontmatter } from "../skills/frontmatter.js";
 import { logger } from "../api.js";
@@ -24,6 +25,7 @@ import {
 } from "./provider-resolver.js";
 import { weightedReciprocalRankFusion } from "./rrf.js";
 import { createSkillIndexGc } from "./skill-index-gc.js";
+import { updateIndexInWorker } from "./index-update.js";
 import {
   catalogSignature,
   skillsForCatalog,
@@ -34,6 +36,7 @@ import {
   writeSnapshotMetadata,
   type SnapshotSkill,
 } from "./snapshot-metadata.js";
+import { needsVectorLayoutMigration } from "./vector-layout.js";
 
 const META_COLLECTION = "skill-meta";
 const BODY_COLLECTION = "skill-body";
@@ -49,6 +52,7 @@ type RefreshPhase =
   | "build-lock"
   | "snapshot"
   | "store-open"
+  | "vector-migration"
   | "update"
   | "mapping"
   | "embed"
@@ -526,6 +530,7 @@ type SharedIndexState = {
   store?: QMDStore;
   opening?: Promise<QMDStore | undefined>;
   connectionSignature?: string;
+  discoveryGeneration?: string | null;
   releasePin?: () => void;
   pinning?: Promise<boolean>;
   retiring?: Promise<void>;
@@ -593,6 +598,8 @@ export function createSkillQmdIndex(params: {
     }
   };
   const agents = new Map<string, AgentIndexState>();
+  const refreshController = new AbortController();
+  const refreshSignal = refreshController.signal;
   let admissionStopped = false;
   let closed = false;
   const indexes = new Map<string, SharedIndexState>();
@@ -728,8 +735,12 @@ export function createSkillQmdIndex(params: {
             state.publishedConnection = metadata.connection;
           }
         }
-        state.status = "ready";
-        state.usable = true;
+        state.usable = Boolean(
+          params.createStore ||
+          metadata?.ready !== false ||
+          metadata.lexicalReady === true,
+        );
+        state.status = state.usable ? "ready" : "idle";
       } catch {
         indexes.delete(entry.name);
       }
@@ -779,7 +790,7 @@ export function createSkillQmdIndex(params: {
           agentId = encodedAgentId;
         }
         const agent = agentState(agentId);
-        agent.fingerprint = parsed.fingerprint;
+        if (shared.usable) agent.fingerprint = parsed.fingerprint;
         agent.expectedFingerprint = parsed.fingerprint;
         agent.allowedSkillNames = new Set(
           Array.isArray(parsed.allowedSkillNames)
@@ -799,7 +810,11 @@ export function createSkillQmdIndex(params: {
     ? Promise.resolve()
     : runBackgroundTask(loadExistingIndexCatalog);
 
-  type DiscoveryMapping = { fingerprint: string; names: Set<string> };
+  type DiscoveryMapping = {
+    fingerprint: string;
+    names: Set<string>;
+    lexicalGeneration: string | null;
+  };
 
   async function readDiscoveryMapping(
     agentId: string,
@@ -832,9 +847,13 @@ export function createSkillQmdIndex(params: {
         !(await fs.lstat(path.join(root, "skill-search.sqlite"))).isFile()
       )
         return;
+      const metadata = readSnapshotMetadata(root);
+      if (metadata?.ready === false && metadata.lexicalReady !== true) return;
       return {
         fingerprint: parsed.fingerprint,
         names: new Set(parsed.allowedSkillNames),
+        lexicalGeneration:
+          metadata?.lexicalGeneration ?? metadata?.signature ?? null,
       };
     } catch {
       return;
@@ -988,6 +1007,16 @@ export function createSkillQmdIndex(params: {
           return;
         }
         bindDiscovery(agentId, latest);
+        if (!params.createStore) {
+          // A different plugin instance or process may have published this snapshot.
+          if (
+            state.discoveryGeneration !== undefined &&
+            state.discoveryGeneration !== latest.lexicalGeneration
+          ) {
+            lease.store.internal.clearCache();
+          }
+          state.discoveryGeneration = latest.lexicalGeneration;
+        }
         transferred = true;
         return { state, lease, names: latest.names };
       } finally {
@@ -1027,6 +1056,53 @@ export function createSkillQmdIndex(params: {
 
   function waitForOperations(state: SharedIndexState): Promise<void> {
     return state.drained ?? Promise.resolve();
+  }
+
+  function nativeVectorMigrationNeeded(state: SharedIndexState): boolean {
+    if (params.createStore) return false;
+    using db = new DatabaseSync(state.databasePath, { readOnly: true });
+    return needsVectorLayoutMigration(db);
+  }
+
+  async function openConfiguredStore(
+    state: SharedIndexState,
+    connection: ReturnType<typeof storeConnection>,
+    readOnly = false,
+  ): Promise<QMDStore> {
+    if (
+      !connection.models.embed_api_url ||
+      !connection.models.embed_api_model ||
+      !connection.models.generate_api_url ||
+      !connection.models.generate_api_model
+    )
+      throw new Error(
+        "QMD embedding and expansion endpoints must be configured.",
+      );
+    const createQmdStore =
+      params.createStore ?? (await import("@wei840222/qmd")).createStore;
+    const store = await createQmdStore({
+      dbPath: state.databasePath,
+      ...(readOnly ? { readOnly: true } : {}),
+      config: {
+        collections: skillSnapshotCollections(state.docsRoot),
+        models: connection.models,
+      },
+      remoteRequestTimeoutMs: connection.remoteRequestTimeoutMs,
+    });
+    if (readOnly && !params.createStore) {
+      try {
+        // QMD still reads the legacy on-disk expansion cache in read-only
+        // mode, and its keys omit the provider URL. Use only its memory cache.
+        store.internal.db.exec(
+          "CREATE TEMP VIEW llm_cache AS SELECT * FROM main.llm_cache WHERE 0",
+        );
+        store.internal.clearCache();
+      } catch (error) {
+        await store.close();
+        throw error;
+      }
+    }
+    return store;
   }
 
   async function pinState(
@@ -1070,27 +1146,13 @@ export function createSkillQmdIndex(params: {
           state.store = undefined;
           state.connectionSignature = undefined;
           if (closed) return;
+          if (!params.readOnly && nativeVectorMigrationNeeded(state)) return;
           const connection = storeConnection();
-          if (
-            !connection.models.embed_api_url ||
-            !connection.models.embed_api_model ||
-            !connection.models.generate_api_url ||
-            !connection.models.generate_api_model
-          )
-            throw new Error(
-              "QMD embedding and expansion endpoints must be configured.",
-            );
-          const createQmdStore =
-            params.createStore ?? (await import("@wei840222/qmd")).createStore;
-          const store = await createQmdStore({
-            dbPath: state.databasePath,
-            ...(params.readOnly ? { readOnly: true } : {}),
-            config: {
-              collections: skillSnapshotCollections(state.docsRoot),
-              models: connection.models,
-            },
-            remoteRequestTimeoutMs: connection.remoteRequestTimeoutMs,
-          });
+          const store = await openConfiguredStore(
+            state,
+            connection,
+            params.readOnly || !params.createStore,
+          );
           state.store = store;
           state.connectionSignature = connection.signature;
           // Configuration can change while opening. Do not lend a stale store.
@@ -1269,7 +1331,7 @@ export function createSkillQmdIndex(params: {
     snapshotAgents: ReadonlyMap<string, readonly SnapshotSkill[]>,
   ): Promise<void> {
     for (const agentId of state.agentIds) {
-      if (closed) return;
+      if (admissionStopped) return;
       const agent = agents.get(agentId);
       const skills = snapshotAgents.get(agentId);
       if (
@@ -1287,6 +1349,7 @@ export function createSkillQmdIndex(params: {
       )
         continue;
       const isCurrent = () =>
+        !admissionStopped &&
         agent.requestedSkills === skills &&
         agent.expectedFingerprint === state.fingerprint;
       const written = await writeAgentMapping(
@@ -1311,10 +1374,11 @@ export function createSkillQmdIndex(params: {
   }
 
   async function refreshIndex(state: SharedIndexState): Promise<void> {
+    if (admissionStopped) return;
     clearRetryTimer(state);
     if (!state.store) state.status = "building";
     if (!(await pinState(state, true))) {
-      if (!closed)
+      if (!admissionStopped)
         recordRefreshProblem(
           state,
           Object.assign(new Error("qmd skill catalog is busy"), {
@@ -1328,7 +1392,7 @@ export function createSkillQmdIndex(params: {
     const locked = await withFileLock(
       state.root,
       async () => {
-        if (closed) return true;
+        if (admissionStopped) return true;
         try {
           phase = "snapshot";
           await fs.mkdir(state.root, { recursive: true });
@@ -1344,19 +1408,34 @@ export function createSkillQmdIndex(params: {
             throw new Error("QMD index membership changed during scheduling");
           }
           const signature = await snapshotSignature(skills);
-          const { signature: connection, publicSignature } = storeConnection();
+          const settings = storeConnection();
+          const { signature: connection, publicSignature } = settings;
           const persistedAgents = Object.fromEntries(snapshotAgents);
           const sameConnection = state.refreshedConnection
             ? state.refreshedConnection === connection
             : metadata?.connection === publicSignature;
-          if (
+          const matchingSnapshot =
             state.usable &&
             sameConnection &&
-            !state.consecutiveFailures &&
             metadata?.ready &&
-            metadata.signature === signature
+            metadata.signature === signature;
+          const migrateVectors =
+            matchingSnapshot && nativeVectorMigrationNeeded(state);
+          if (
+            matchingSnapshot &&
+            (migrateVectors || !state.consecutiveFailures)
           ) {
-            if (closed) return true;
+            if (admissionStopped) return true;
+            if (migrateVectors) {
+              phase = "vector-migration";
+              await updateIndexInWorker(
+                { dbPath: state.databasePath, migrateVectorLayout: true },
+                { shutdownSignal: refreshSignal },
+              );
+              if (admissionStopped) return true;
+              resetRetryState(state);
+            }
+            phase = "mapping";
             if (
               !sameMembers(
                 new Map(Object.entries(metadata.agents)),
@@ -1367,6 +1446,7 @@ export function createSkillQmdIndex(params: {
                 signature,
                 connection: publicSignature,
                 ready: true,
+                lexicalGeneration: metadata.lexicalGeneration,
                 agents: persistedAgents,
               });
             }
@@ -1378,13 +1458,14 @@ export function createSkillQmdIndex(params: {
             state.status = "ready";
             return true;
           }
-          if (closed) return true;
+          if (admissionStopped) return true;
           // Claim the sources before touching docs so a failed update cannot
           // make the same fingerprint available to a conflicting writer.
           writeSnapshotMetadata(state.root, {
             signature,
             connection: publicSignature,
             ready: false,
+            lexicalReady: false,
             agents: persistedAgents,
           });
           state.publishedSkills = snapshotAgents;
@@ -1392,25 +1473,66 @@ export function createSkillQmdIndex(params: {
             docsRoot: state.docsRoot,
             skills,
           });
+          if (admissionStopped) return true;
           phase = "store-open";
-          const lease = await acquireStore(state);
-          if (!lease) {
-            if (!closed)
+          const lease = params.createStore
+            ? await acquireStore(state)
+            : undefined;
+          if (params.createStore && !lease) {
+            if (!admissionStopped)
               throw (
                 state.lastRefreshError ?? new Error("QMD store unavailable")
               );
             return true;
           }
-          const { store } = lease;
+          let writer: QMDStore | undefined;
           try {
+            if (admissionStopped) return true;
             phase = "update";
-            await store.update();
-            if (closed) return true;
-            state.usable = true;
+            if (lease) {
+              // Injected stores own their update behavior and may not be file-backed.
+              await lease.store.update();
+            } else {
+              try {
+                await updateIndexInWorker(
+                  {
+                    dbPath: state.databasePath,
+                    collections: skillSnapshotCollections(state.docsRoot),
+                  },
+                  { shutdownSignal: refreshSignal },
+                );
+              } catch (error) {
+                state.usable = false;
+                throw error;
+              } finally {
+                // QMD clears process-local caches and fences in-flight fills.
+                state.store?.internal.clearCache();
+              }
+            }
+            if (admissionStopped) return true;
+            if (!lease && settings.signature !== storeConnection().signature) {
+              state.revision++;
+              return true;
+            }
+            phase = "store-open";
+            const store =
+              lease?.store ??
+              (writer = await openConfiguredStore(state, settings));
+            if (admissionStopped) return true;
             phase = "mapping";
+            const lexicalGeneration = randomUUID();
+            writeSnapshotMetadata(state.root, {
+              signature,
+              connection: publicSignature,
+              ready: false,
+              lexicalReady: true,
+              lexicalGeneration,
+              agents: persistedAgents,
+            });
+            state.usable = true;
             await bindAgents(state, snapshotAgents);
             state.status = "ready";
-            if (closed) return true;
+            if (admissionStopped) return true;
             phase = "embed";
             const embedResult = await store.embed(
               state.forceEmbeddingRebuild ? { force: true } : undefined,
@@ -1418,6 +1540,11 @@ export function createSkillQmdIndex(params: {
             state.forceEmbeddingRebuild = false;
             phase = "status";
             const status = await store.getStatus();
+            if (admissionStopped) return true;
+            if (!lease && settings.signature !== storeConnection().signature) {
+              state.revision++;
+              return true;
+            }
             state.needsEmbedding = status.needsEmbedding;
             if (embedResult.errors > 0 || status.needsEmbedding > 0) {
               recordRefreshProblem(
@@ -1434,6 +1561,7 @@ export function createSkillQmdIndex(params: {
                 signature,
                 connection: publicSignature,
                 ready: true,
+                lexicalGeneration,
                 agents: persistedAgents,
               });
               state.refreshSignature = signature;
@@ -1443,16 +1571,19 @@ export function createSkillQmdIndex(params: {
             }
             state.status = "ready";
           } finally {
-            lease.release();
+            lease?.release();
+            await writer?.close();
           }
         } catch (error) {
-          recordRefreshProblem(state, error, phase);
+          if (!admissionStopped) recordRefreshProblem(state, error, phase);
         }
         return true;
       },
-      { maxWaitMs: 30 * 60 * 1000 },
-    );
-    if (locked === undefined) {
+      { maxWaitMs: 30 * 60 * 1000, signal: refreshSignal },
+    ).catch((error: unknown) => {
+      if (!refreshSignal.aborted || error !== refreshSignal.reason) throw error;
+    });
+    if (locked === undefined && !admissionStopped) {
       recordRefreshProblem(
         state,
         Object.assign(new Error("skill index refresh lock is busy"), {
@@ -1477,6 +1608,7 @@ export function createSkillQmdIndex(params: {
     const skills = state.catalog && skillsForCatalog(members, state.catalog);
     if (!skills || state.refreshSignature !== (await snapshotSignature(skills)))
       return false;
+    if (nativeVectorMigrationNeeded(state)) return false;
     state.refreshedConnection = connection.signature;
     await bindAgents(state, members);
     return true;
@@ -1495,7 +1627,11 @@ export function createSkillQmdIndex(params: {
           // Recheck under the build lock and keep refresh error handling centralized.
         }
         await refreshIndex(state);
-      } while (!closed && state.agentIds.size && revision !== state.revision);
+      } while (
+        !admissionStopped &&
+        state.agentIds.size &&
+        revision !== state.revision
+      );
     });
     state.refreshing = refreshing;
     void refreshing.then(() => {
@@ -1570,6 +1706,7 @@ export function createSkillQmdIndex(params: {
 
   function stopAdmission(): void {
     admissionStopped = true;
+    refreshController.abort();
     for (const state of indexes.values()) {
       clearRetryTimer(state);
       clearRetirementRetry(state);
@@ -1619,7 +1756,11 @@ export function createSkillQmdIndex(params: {
             ? indexes.get(agent.fingerprint)
             : undefined;
         lease = discovery?.lease;
-        if (!state || (expected && state.fingerprint !== expected)) {
+        if (
+          !state ||
+          !state.usable ||
+          (expected && state.fingerprint !== expected)
+        ) {
           if (
             !closed &&
             !params.readOnly &&

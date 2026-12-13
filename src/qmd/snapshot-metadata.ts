@@ -18,6 +18,8 @@ const metadataSchema = z.object({
   version: z.literal(2),
   signature: z.string().regex(/^[a-f0-9]{64}$/),
   ready: z.boolean(),
+  lexicalReady: z.boolean().optional(),
+  lexicalGeneration: z.uuid().optional(),
   connection: z.string().regex(/^[a-f0-9]{64}$/),
   agents: z.record(
     z.string(),
