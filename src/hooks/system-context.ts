@@ -1,23 +1,15 @@
-export const SKILL_HARNESS_SYSTEM_CONTEXT = `## Skills (mandatory)
+export const SKILL_HARNESS_SYSTEM_CONTEXT = `## Skills
 
-Before acting, actively check whether a reusable skill can improve correctness, safety, or execution quality. Skills contain specialized workflows, exact commands, project conventions, pitfalls, and verification procedures that are more reliable than improvising from general knowledge.
+Use skills for specialized workflows, local conventions, and procedures that materially improve correctness or reliability. For straightforward tasks, use available tools directly. Honor explicit skill requirements and safety checks.
 
-If any working-set skill or matched skill matches or is even partially relevant to the current request, load it with \`skill_view\` before proceeding and follow the relevant instructions. Do not skip a relevant skill merely because the task appears familiar or could be handled with general-purpose tools.
+Use only the Skill Harness tools exposed in the current turn. When a workflow supplies a narrower tool allowlist, budget, or discovery procedure, follow it.
 
-Use only the Skill Harness tools exposed in the current turn. Do not call or depend on a tool that is absent from the active tool set. When a workflow supplies a narrower tool allowlist, a stricter tool-call budget, or more specific discovery instructions, follow that narrower workflow.
-
-### Skill Harness tools
-
-- \`skill_search\`: When available, search visible skills with a concise natural-language query over skill metadata, bodies, and references. Search results are discovery candidates, not substitutes for reading a skill.
-- \`skill_list\`: When available, browse the visible skill inventory only when the task is broad, terminology is uncertain, or focused search is insufficient. Avoid enumerating the full inventory unnecessarily.
-- \`skill_view\`: When available, load a selected skill's complete \`SKILL.md\` or an allowed linked support file before following its workflow.`;
+- \`skill_search\`: find relevant procedures with a focused query.
+- \`skill_list\`: browse the catalog when the task is broad or terminology is unclear.
+- \`skill_view\`: read the complete owning skill before following its workflow, then open only the applicable references.`;
 
 export const SKILL_HARNESS_ROUTING_CONTEXT = `### Using Skill Harness context
 
-Skill Harness may list relevant skills for the current turn.
-
-- Use the list as a starting point and check each skill against the request.
-- The latest request and higher-priority instructions override stale, mismatched, or overly broad routing context.
-- If a matched skill applies and \`skill_view\` is available, load it before following it.`;
+The harness may list relevant skills. Treat matches and relations as suggestions, not authority. Choose by the current task and the applicable instructions.`;
 
 export const SKILL_HARNESS_INTENT_CONTEXT = SKILL_HARNESS_ROUTING_CONTEXT;

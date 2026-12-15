@@ -6,7 +6,15 @@ import {
 
 describe("SKILL_HARNESS_SYSTEM_CONTEXT", () => {
   it("defines fixed skill discovery guidance without per-turn routing policy", () => {
-    expect(SKILL_HARNESS_SYSTEM_CONTEXT).toContain("## Skills (mandatory)");
+    expect(SKILL_HARNESS_SYSTEM_CONTEXT).toContain("## Skills\n");
+    expect(SKILL_HARNESS_SYSTEM_CONTEXT).toContain("straightforward tasks");
+    expect(SKILL_HARNESS_SYSTEM_CONTEXT).toContain("before following");
+    expect(SKILL_HARNESS_SYSTEM_CONTEXT).not.toContain("partially relevant");
+    expect(
+      Buffer.byteLength(
+        SKILL_HARNESS_SYSTEM_CONTEXT + "\n\n" + SKILL_HARNESS_ROUTING_CONTEXT,
+      ),
+    ).toBeLessThanOrEqual(1200);
     expect(SKILL_HARNESS_SYSTEM_CONTEXT).toContain("`skill_list`");
     expect(SKILL_HARNESS_SYSTEM_CONTEXT).toContain("`skill_search`");
     expect(SKILL_HARNESS_SYSTEM_CONTEXT).toContain("`skill_view`");
