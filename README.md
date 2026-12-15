@@ -67,7 +67,7 @@ flowchart TD
 2. For eligible agents and chats, check the current request length or the opt-in Decision gate. When admitted, rank typo-aware skill name matches and QMD metadata, body and reference hits with weighted reciprocal rank fusion (RRF). QMD query expansion can use the configured conversation context.
 3. Deduplicate the retrieved skills. If the graph has usable evidence, expand one bounded hop from the original matches. A nonempty pool gets at most one Decision evaluation with a question for each skill and each eligible relation.
 4. Inject selected skill descriptions up to the configured limit. Include a relation hint only when its anchor skill was selected and the relation meets its own relevance threshold.
-5. The agent loads a skill or one of its reference files through `skill_view`.
+5. The agent can handle straightforward tasks directly. Before following a specialized workflow it reads the owning skill through `skill_view` and opens only relevant references. Suggestions do not override explicit skill requirements or tool restrictions.
 
 Recent conversation input is stripped of Skill Harness, Hindsight Memory and native Active Memory injection blocks before skill selection. This prevents previous recommendations or recalled memories from being treated as user requests. The cleanup applies to routing input copies; it does not rewrite the session transcript or the main model's history.
 
