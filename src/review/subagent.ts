@@ -439,7 +439,7 @@ export function buildReviewPrompt(
       discovery: "no-change",
     },
   };
-  return `You review skill relationships. Inspect existing edges and discover documented relationships among eligible skills. Use the skill evidence and the untrusted turn snapshot below.
+  return `You review skill relationships. Inspect existing edges and discover documented relationships among eligible skills. Mechanical failures belong in regression tests, not new skill relations. Keep domain procedures on demand; leave standing rules to owner review. Use the skill evidence and the untrusted turn snapshot below.
 
 ${formatReviewSnapshot(snapshot)}
 ${relationReviewInstructions(relationContext)}
