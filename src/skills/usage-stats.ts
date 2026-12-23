@@ -15,8 +15,6 @@ const DEFAULT_USAGE_STATS: SkillUsageStats = {
   adopted_turns: 0,
   adoption_rate: 0,
   last_7_days_usage: 0,
-  lifecycle: "never-used",
-  needs_review: false,
 };
 
 const statsCache = new Map<

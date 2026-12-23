@@ -53,8 +53,9 @@ function writeStats(stateDir: string): void {
           usageTurns: 9,
           intentMatchedTurns: 10,
           adoptedTurns: 7,
-          adoptionRate: 0.7,
           lastUsedAt: today,
+          // Legacy v7 persisted fields kept to verify read compatibility.
+          adoptionRate: 0.7,
           lifecycle: "active",
           needsReview: false,
         },
@@ -169,14 +170,18 @@ describe("readAvailableSkill", () => {
         adopted_turns: 7,
         adoption_rate: 0.7,
         last_7_days_usage: 4,
-        lifecycle: "active",
-        needs_review: false,
       },
       linked_files: {
         references: ["references/style.md"],
         templates: ["templates/note.md"],
       },
     });
+    expect(result.success ? result.usage_stats : undefined).not.toHaveProperty(
+      "lifecycle",
+    );
+    expect(result.success ? result.usage_stats : undefined).not.toHaveProperty(
+      "needs_review",
+    );
     expect(result.success ? result.content : "").toContain("# Writer");
   });
 

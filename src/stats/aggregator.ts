@@ -90,14 +90,6 @@ export function readUsageFromStats(
       const adoption = intentMatchedTurns
         ? adoptedTurns / intentMatchedTurns
         : 0;
-      const age = lastUsedAt ? nowMs - Date.parse(lastUsedAt) : 0;
-      const lifecycle = !lastUsedAt
-        ? "never-used"
-        : age >= 90 * DAY_MS
-          ? "archive"
-          : age >= 30 * DAY_MS
-            ? "stale"
-            : "active";
       return [
         name,
         {
@@ -111,8 +103,6 @@ export function readUsageFromStats(
               date >= firstDate && date <= lastDate ? sum + usage : sum,
             0,
           ),
-          lifecycle,
-          needs_review: intentMatchedTurns >= 5 && adoption < 0.7,
         },
       ];
     }),
