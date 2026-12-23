@@ -279,10 +279,16 @@ function collectCurrentEmbedTitles(db: DatabaseSync): Map<string, string> {
 
 /**
  * Captures the exact title QMD's `store.embed()` will prepend to each newly
- * embedded document hash before `store.embed()` runs. Hashes that already have
- * existing vector chunks are excluded (preserving their original provenance),
- * and any partially embedded hash whose `MIN(path)` title changed has its
- * provenance invalidated so mixed-title chunks can never be reused.
+ * embedded document hash before `store.embed()` runs.
+ * - For `force: true` rebuilds or mismatched/absent provider state, purges all
+ *   existing provenance BEFORE `store.embed()` runs so overlapping donor reads,
+ *   throws, or shutdown/admission-stop aborts can never observe stale titles
+ *   alongside replacement chunks.
+ * - For incremental embeds, purges orphaned provenance rows (hashes with zero
+ *   remaining `content_vectors` rows or mismatched provider identity) BEFORE
+ *   `store.embed()` runs so a reappearing hash under a new filename cannot
+ *   inherit stale provenance, and invalidates any partially embedded hash whose
+ *   `MIN(path)` title changed before completion.
  */
 export function prepareEmbeddingTitleProvenance(
   store: QMDStore,
@@ -297,8 +303,6 @@ export function prepareEmbeddingTitleProvenance(
   ensureProvenanceSchema(db);
 
   const currentTitles = collectCurrentEmbedTitles(db);
-  if (currentTitles.size === 0) return { force, plannedNewTitles };
-
   const existingState = readEmbeddingStateRow(db);
   const matchingExisting =
     !force &&
@@ -309,11 +313,36 @@ export function prepareEmbeddingTitleProvenance(
       : undefined;
 
   if (!matchingExisting) {
+    // Purge all prior provenance BEFORE destructive/forced rebuild or provider
+    // rotation begins so concurrent donor reads and aborted runs fail closed.
+    db.exec(`DELETE FROM ${PROVENANCE_TABLE}`);
     for (const [hash, title] of currentTitles) {
       plannedNewTitles.set(hash, title);
     }
     return { force, plannedNewTitles };
   }
+
+  // Purge stale-provider and orphaned (zero-vector) provenance rows BEFORE
+  // store.embed() writes replacement chunks so reappearing hashes never keep
+  // a previous filename's title.
+  db.transaction(() => {
+    db.prepare(
+      `DELETE FROM ${PROVENANCE_TABLE}
+       WHERE model != ? OR embed_fingerprint != ?`,
+    ).run(matchingExisting.model, matchingExisting.fingerprint);
+    db.prepare(
+      `DELETE FROM ${PROVENANCE_TABLE}
+       WHERE model = ? AND embed_fingerprint = ?
+         AND NOT EXISTS (
+           SELECT 1 FROM content_vectors cv
+           WHERE cv.hash = ${PROVENANCE_TABLE}.hash
+             AND cv.model = ${PROVENANCE_TABLE}.model
+             AND cv.embed_fingerprint = ${PROVENANCE_TABLE}.embed_fingerprint
+         )`,
+    ).run(matchingExisting.model, matchingExisting.fingerprint);
+  }).immediate();
+
+  if (currentTitles.size === 0) return { force, plannedNewTitles };
 
   const existingCounts = new Map<
     string,
@@ -436,7 +465,7 @@ export function recordEmbeddingTitleProvenance(
      LIMIT 1`,
   );
   const insertProv = db.prepare(
-    `INSERT OR IGNORE INTO ${PROVENANCE_TABLE} (hash, model, embed_fingerprint, title)
+    `INSERT OR REPLACE INTO ${PROVENANCE_TABLE} (hash, model, embed_fingerprint, title)
      VALUES (?, ?, ?, ?)`,
   );
   const purgeAll = db.prepare(`DELETE FROM ${PROVENANCE_TABLE}`);

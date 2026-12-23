@@ -699,11 +699,259 @@ describe("seedVectorsFromSources", () => {
       expect(provAfterForce.cnt).toBeGreaterThan(0);
 
       const forcePlan = prepareEmbeddingTitleProvenance(donor, { force: true });
+      // Provenance must already be purged BEFORE store.embed({ force: true })
+      // runs so overlapping donor reads or aborted runs never see stale titles.
+      const provMidForce = donor.internal.db
+        .prepare("SELECT COUNT(*) AS cnt FROM skill_harness_vector_provenance")
+        .get() as { cnt: number };
+      expect(provMidForce.cnt).toBe(0);
+
       recordEmbeddingTitleProvenance(donor, forcePlan, { threw: true });
       const provAfterThrow = donor.internal.db
         .prepare("SELECT COUNT(*) AS cnt FROM skill_harness_vector_provenance")
         .get() as { cnt: number };
       expect(provAfterThrow.cnt).toBe(0);
+    } finally {
+      await donor.close();
+    }
+  });
+
+  it("purges orphaned provenance before re-embedding a reappearing hash under a new filename", async () => {
+    const root = await mkdtemp(
+      path.join(tmpdir(), "skill-harness-vec-orphan-reappear-"),
+    );
+    roots.push(root);
+    const server = await createMockEmbeddingServer();
+    const sharedBody = "Orphanable headingless checklist body.\n";
+    const models = {
+      embed_api_url: server.baseUrl,
+      embed_api_model: "text-embedding-3-small",
+      embed_api_key: "orphan-key-1",
+      embed_dimension: 32,
+      generate_api_url: server.baseUrl,
+      generate_api_model: "gpt-4o-mini",
+      generate_api_key: "orphan-key-1",
+    };
+
+    const docsRoot = path.join(root, "donor-docs");
+    await mkdir(path.join(docsRoot, "references", "s1"), { recursive: true });
+    const alphaPath = path.join(docsRoot, "references", "s1", "alpha.md");
+    const betaPath = path.join(docsRoot, "references", "s1", "beta.md");
+    await writeFile(alphaPath, sharedBody, "utf8");
+    const collections = {
+      "skill-references": {
+        path: path.join(docsRoot, "references"),
+        pattern: "**/*",
+      },
+    };
+    const donorPath = path.join(root, "donor.sqlite");
+    const donor = await createStore({
+      dbPath: donorPath,
+      config: { collections, models },
+    });
+    try {
+      // Step 1: Embed alpha.md -> provenance records "alpha".
+      await donor.update();
+      expect((await embedWithProvenance(donor)).errors).toBe(0);
+      const { hash } = donor.internal.db
+        .prepare("SELECT hash FROM documents WHERE path = 's1/alpha.md'")
+        .get() as { hash: string };
+      expect(
+        donor.internal.db
+          .prepare(
+            "SELECT title FROM skill_harness_vector_provenance WHERE hash = ?",
+          )
+          .get(hash),
+      ).toEqual({ title: "alpha" });
+
+      // Step 2: Remove alpha.md so its hash becomes orphaned and QMD cleans up
+      // its content_vectors rows while leaving skill_harness_vector_provenance.
+      await rm(alphaPath);
+      await donor.update();
+      donor.internal.cleanupOrphanedVectors();
+      expect(
+        donor.internal.db
+          .prepare("SELECT COUNT(*) AS cnt FROM content_vectors WHERE hash = ?")
+          .get(hash),
+      ).toEqual({ cnt: 0 });
+
+      // Step 3: Same body reappears under beta.md -> prepareEmbeddingTitleProvenance
+      // must purge the orphaned "alpha" provenance BEFORE store.embed() writes
+      // replacement vectors, and record "beta" afterward.
+      await writeFile(betaPath, sharedBody, "utf8");
+      await donor.update();
+      const plan = prepareEmbeddingTitleProvenance(donor);
+      expect(
+        donor.internal.db
+          .prepare(
+            "SELECT title FROM skill_harness_vector_provenance WHERE hash = ?",
+          )
+          .get(hash),
+      ).toBeUndefined();
+      expect((await donor.embed()).errors).toBe(0);
+      recordEmbeddingTitleProvenance(donor, plan);
+      expect(
+        donor.internal.db
+          .prepare(
+            "SELECT title FROM skill_harness_vector_provenance WHERE hash = ?",
+          )
+          .get(hash),
+      ).toEqual({ title: "beta" });
+    } finally {
+      await donor.close();
+    }
+    server.reset();
+
+    // Step 4: Downstream target with alpha.md MUST decline the "beta"-embedded
+    // donor vector, while a downstream target with beta.md CAN safely reuse it.
+    const alphaTgtRoot = path.join(root, "tgt-alpha");
+    await mkdir(path.join(alphaTgtRoot, "references", "s1"), {
+      recursive: true,
+    });
+    await writeFile(
+      path.join(alphaTgtRoot, "references", "s1", "alpha.md"),
+      sharedBody,
+      "utf8",
+    );
+    const alphaTarget = await createStore({
+      dbPath: path.join(root, "tgt-alpha.sqlite"),
+      config: {
+        collections: {
+          "skill-references": {
+            path: path.join(alphaTgtRoot, "references"),
+            pattern: "**/*",
+          },
+        },
+        models: { ...models, embed_api_key: "orphan-key-alpha" },
+      },
+    });
+    try {
+      await alphaTarget.update();
+      expect(await seedVectorsFromSources(alphaTarget, [donorPath])).toEqual({
+        seededDocs: 0,
+        seededChunks: 0,
+      });
+    } finally {
+      await alphaTarget.close();
+    }
+
+    const betaTgtRoot = path.join(root, "tgt-beta");
+    await mkdir(path.join(betaTgtRoot, "references", "s1"), {
+      recursive: true,
+    });
+    await writeFile(
+      path.join(betaTgtRoot, "references", "s1", "beta.md"),
+      sharedBody,
+      "utf8",
+    );
+    const betaTarget = await createStore({
+      dbPath: path.join(root, "tgt-beta.sqlite"),
+      config: {
+        collections: {
+          "skill-references": {
+            path: path.join(betaTgtRoot, "references"),
+            pattern: "**/*",
+          },
+        },
+        models: { ...models, embed_api_key: "orphan-key-beta" },
+      },
+    });
+    try {
+      await betaTarget.update();
+      expect(await seedVectorsFromSources(betaTarget, [donorPath])).toEqual({
+        seededDocs: 1,
+        seededChunks: 1,
+      });
+    } finally {
+      await betaTarget.close();
+    }
+  });
+
+  it("blocks overlapping donor reads and aborted forced rebuilds from observing stale provenance", async () => {
+    const root = await mkdtemp(
+      path.join(tmpdir(), "skill-harness-vec-force-overlap-"),
+    );
+    roots.push(root);
+    const server = await createMockEmbeddingServer();
+    const sharedBody = "Shared headingless force-rebuild overlap body.\n";
+    const models = {
+      embed_api_url: server.baseUrl,
+      embed_api_model: "text-embedding-3-small",
+      embed_api_key: "force-key-1",
+      embed_dimension: 32,
+      generate_api_url: server.baseUrl,
+      generate_api_model: "gpt-4o-mini",
+      generate_api_key: "force-key-1",
+    };
+
+    const donorDocsRoot = path.join(root, "donor-docs");
+    await mkdir(path.join(donorDocsRoot, "references", "s1"), {
+      recursive: true,
+    });
+    const alphaFile = path.join(donorDocsRoot, "references", "s1", "alpha.md");
+    const betaFile = path.join(donorDocsRoot, "references", "s1", "beta.md");
+    await writeFile(alphaFile, sharedBody, "utf8");
+    await writeFile(betaFile, sharedBody, "utf8");
+    const donorCollections = {
+      "skill-references": {
+        path: path.join(donorDocsRoot, "references"),
+        pattern: "**/*",
+      },
+    };
+    const donorPath = path.join(root, "donor.sqlite");
+    const donor = await createStore({
+      dbPath: donorPath,
+      config: { collections: donorCollections, models },
+    });
+    try {
+      // Initial build embeds under "alpha", then alpha.md is edited so beta.md
+      // holds the hash while provenance still says "alpha".
+      await donor.update();
+      expect((await embedWithProvenance(donor)).errors).toBe(0);
+      await writeFile(alphaFile, "Distinct alpha content.\n", "utf8");
+      await donor.update();
+      expect((await embedWithProvenance(donor)).errors).toBe(0);
+
+      // Start a same-fingerprint forced rebuild: prepareEmbeddingTitleProvenance
+      // must purge old "alpha" provenance BEFORE store.embed({ force: true })
+      // runs, so even if an overlapping donor read occurs after replacement
+      // chunks commit (or if shutdown/abort skips recordEmbeddingTitleProvenance),
+      // an alpha.md target CANNOT copy the new beta-embedded vector.
+      prepareEmbeddingTitleProvenance(donor, { force: true });
+      expect((await donor.embed({ force: true })).errors).toBe(0);
+      // Intentionally omit recordEmbeddingTitleProvenance to simulate
+      // mid-flight overlapping read OR abort/admission-stop skipping recorder.
+
+      const alphaTgtRoot = path.join(root, "tgt-alpha");
+      await mkdir(path.join(alphaTgtRoot, "references", "s1"), {
+        recursive: true,
+      });
+      await writeFile(
+        path.join(alphaTgtRoot, "references", "s1", "alpha.md"),
+        sharedBody,
+        "utf8",
+      );
+      const alphaTarget = await createStore({
+        dbPath: path.join(root, "tgt-alpha.sqlite"),
+        config: {
+          collections: {
+            "skill-references": {
+              path: path.join(alphaTgtRoot, "references"),
+              pattern: "**/*",
+            },
+          },
+          models: { ...models, embed_api_key: "force-key-target" },
+        },
+      });
+      try {
+        await alphaTarget.update();
+        expect(await seedVectorsFromSources(alphaTarget, [donorPath])).toEqual({
+          seededDocs: 0,
+          seededChunks: 0,
+        });
+      } finally {
+        await alphaTarget.close();
+      }
     } finally {
       await donor.close();
     }
