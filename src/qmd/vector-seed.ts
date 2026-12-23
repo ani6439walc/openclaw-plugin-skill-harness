@@ -7,6 +7,7 @@ const VEC_TABLE = "vectors_by_collection";
 const LEGACY_VEC_TABLE = "vectors_vec";
 const VEC_ROWS_TABLE = "vector_rows";
 const VEC_COLLECTION_IDS_TABLE = "vector_collection_ids";
+const PROVENANCE_TABLE = "skill_harness_vector_provenance";
 const SEED_BATCH_DOCS = 256;
 
 interface EmbeddingIndexStateRow {
@@ -21,9 +22,17 @@ interface EmbeddingIndexStateRow {
   lease_expires_at: number | null;
 }
 
+interface ExpectedProviderIdentity {
+  providerId: string;
+  model: string;
+  dimension: number;
+  remote: boolean;
+  providerIdentityMaterial: string;
+}
+
 interface PendingTargetDoc {
   collections: Set<string>;
-  /** Effective title of MIN(path) for this hash — matches QMD's embed input title. */
+  /** Exact title QMD's store.embed() computes from extractTitle(body, MIN(path)). */
   title: string;
 }
 
@@ -40,8 +49,44 @@ export interface VectorSeedResult {
   seededChunks: number;
 }
 
+export interface EmbeddingTitlePlan {
+  force: boolean;
+  plannedNewTitles: Map<string, string>;
+}
+
 function sha256(value: string): string {
   return createHash("sha256").update(value).digest("hex");
+}
+
+/**
+ * Matches pinned @wei840222/qmd@2026.11.10 extractTitle(content, filename) so
+ * recorded provenance and target matching agree bit-for-bit with the title
+ * QMD prepends to each chunk before embedding.
+ */
+function extractQmdEmbedTitle(content: string, docPath: string): string {
+  const ext = docPath.slice(docPath.lastIndexOf(".")).toLowerCase();
+  if (ext === ".md") {
+    const match = content.match(/^##?\s+(.+)$/m);
+    if (match) {
+      const title = (match[1] ?? "").trim();
+      if (title === "📝 Notes" || title === "Notes") {
+        const nextMatch = content.match(/^##\s+(.+)$/m);
+        if (nextMatch?.[1]) return nextMatch[1].trim();
+      }
+      if (title) return title;
+    }
+  } else if (ext === ".org") {
+    const titleProp = content.match(/^#\+TITLE:\s*(.+)$/im);
+    if (titleProp?.[1]) return titleProp[1].trim();
+    const heading = content.match(/^\*+\s+(.+)$/m);
+    if (heading?.[1]) return heading[1].trim();
+  }
+  return (
+    docPath
+      .replace(/\.[^.]+$/, "")
+      .split("/")
+      .pop() || docPath
+  );
 }
 
 function tableExists(db: DatabaseSync, name: string): boolean {
@@ -50,6 +95,46 @@ function tableExists(db: DatabaseSync, name: string): boolean {
       .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?")
       .get(name) !== undefined
   );
+}
+
+function ensureProvenanceSchema(db: DatabaseSync): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS ${PROVENANCE_TABLE} (
+      hash TEXT NOT NULL,
+      model TEXT NOT NULL,
+      embed_fingerprint TEXT NOT NULL,
+      title TEXT NOT NULL,
+      PRIMARY KEY (hash, model, embed_fingerprint)
+    )
+  `);
+}
+
+function resolveExpectedProviderIdentity(
+  store: QMDStore,
+): ExpectedProviderIdentity | undefined {
+  const provider = store.internal.embeddingProvider;
+  if (
+    !provider ||
+    !provider.remote ||
+    provider.dimension === null ||
+    !Number.isInteger(provider.dimension) ||
+    provider.dimension < 1
+  ) {
+    return undefined;
+  }
+  let providerIdentityMaterial: string;
+  try {
+    providerIdentityMaterial = provider.canonicalIdentityMaterial();
+  } catch {
+    return undefined;
+  }
+  return {
+    providerId: provider.providerId,
+    model: provider.model,
+    dimension: provider.dimension,
+    remote: provider.remote,
+    providerIdentityMaterial,
+  };
 }
 
 function readPartitionedVecDimension(db: DatabaseSync): number | null {
@@ -110,13 +195,7 @@ function readEmbeddingStateRow(
 
 function matchesProviderIdentity(
   row: EmbeddingIndexStateRow,
-  expected: {
-    providerId: string;
-    model: string;
-    dimension: number;
-    remote: boolean;
-    providerIdentityMaterial: string;
-  },
+  expected: ExpectedProviderIdentity,
 ): boolean {
   if (row.status === "incompatible") return false;
   if (row.provider_id !== expected.providerId) return false;
@@ -170,37 +249,251 @@ function ensureTargetEmbeddingStateSchema(db: DatabaseSync): void {
   `);
 }
 
+function collectCurrentEmbedTitles(db: DatabaseSync): Map<string, string> {
+  const titles = new Map<string, string>();
+  if (!tableExists(db, "documents") || !tableExists(db, "content")) {
+    return titles;
+  }
+  const rows = db
+    .prepare(
+      `SELECT d.hash, MIN(d.path) AS path, c.doc AS body
+       FROM documents d
+       JOIN content c ON c.hash = d.hash
+       WHERE d.active = 1
+       GROUP BY d.hash`,
+    )
+    .all() as Array<{ hash?: unknown; path?: unknown; body?: unknown }>;
+  for (const row of rows) {
+    if (
+      typeof row.hash !== "string" ||
+      typeof row.path !== "string" ||
+      typeof row.body !== "string" ||
+      !row.body.trim()
+    ) {
+      continue;
+    }
+    titles.set(row.hash, extractQmdEmbedTitle(row.body, row.path));
+  }
+  return titles;
+}
+
+/**
+ * Captures the exact title QMD's `store.embed()` will prepend to each newly
+ * embedded document hash before `store.embed()` runs. Hashes that already have
+ * existing vector chunks are excluded (preserving their original provenance),
+ * and any partially embedded hash whose `MIN(path)` title changed has its
+ * provenance invalidated so mixed-title chunks can never be reused.
+ */
+export function prepareEmbeddingTitleProvenance(
+  store: QMDStore,
+  options?: { force?: boolean },
+): EmbeddingTitlePlan {
+  const force = options?.force === true;
+  const plannedNewTitles = new Map<string, string>();
+  const expected = resolveExpectedProviderIdentity(store);
+  if (!expected) return { force, plannedNewTitles };
+
+  const db = store.internal.db;
+  ensureProvenanceSchema(db);
+
+  const currentTitles = collectCurrentEmbedTitles(db);
+  if (currentTitles.size === 0) return { force, plannedNewTitles };
+
+  const existingState = readEmbeddingStateRow(db);
+  const matchingExisting =
+    !force &&
+    existingState &&
+    matchesProviderIdentity(existingState, expected) &&
+    tableExists(db, "content_vectors")
+      ? existingState
+      : undefined;
+
+  if (!matchingExisting) {
+    for (const [hash, title] of currentTitles) {
+      plannedNewTitles.set(hash, title);
+    }
+    return { force, plannedNewTitles };
+  }
+
+  const existingCounts = new Map<
+    string,
+    {
+      count: number;
+      minTotal: number;
+      maxTotal: number;
+      minSeq: number;
+      maxSeq: number;
+    }
+  >();
+  const rows = db
+    .prepare(
+      `SELECT hash, COUNT(*) AS cnt, MIN(total_chunks) AS min_total,
+              MAX(total_chunks) AS max_total, MIN(seq) AS min_seq, MAX(seq) AS max_seq
+       FROM content_vectors
+       WHERE model = ? AND embed_fingerprint = ?
+       GROUP BY hash`,
+    )
+    .all(matchingExisting.model, matchingExisting.fingerprint) as Array<{
+    hash?: unknown;
+    cnt?: unknown;
+    min_total?: unknown;
+    max_total?: unknown;
+    min_seq?: unknown;
+    max_seq?: unknown;
+  }>;
+  for (const row of rows) {
+    if (
+      typeof row.hash === "string" &&
+      typeof row.cnt === "number" &&
+      typeof row.min_total === "number" &&
+      typeof row.max_total === "number" &&
+      typeof row.min_seq === "number" &&
+      typeof row.max_seq === "number"
+    ) {
+      existingCounts.set(row.hash, {
+        count: row.cnt,
+        minTotal: row.min_total,
+        maxTotal: row.max_total,
+        minSeq: row.min_seq,
+        maxSeq: row.max_seq,
+      });
+    }
+  }
+
+  const selectProv = db.prepare(
+    `SELECT title FROM ${PROVENANCE_TABLE}
+     WHERE hash = ? AND model = ? AND embed_fingerprint = ?`,
+  );
+  const deleteProv = db.prepare(
+    `DELETE FROM ${PROVENANCE_TABLE}
+     WHERE hash = ? AND model = ? AND embed_fingerprint = ?`,
+  );
+
+  for (const [hash, title] of currentTitles) {
+    const existing = existingCounts.get(hash);
+    if (!existing || existing.count === 0) {
+      plannedNewTitles.set(hash, title);
+      continue;
+    }
+    const isComplete =
+      existing.minTotal === existing.maxTotal &&
+      existing.count === existing.maxTotal &&
+      existing.minSeq === 0 &&
+      existing.maxSeq === existing.maxTotal - 1;
+    if (!isComplete) {
+      // Partial chunks exist; if MIN(path) title changed before remaining
+      // chunks are embedded, invalidate provenance to prevent mixed-title reuse.
+      const prev = selectProv.get(
+        hash,
+        matchingExisting.model,
+        matchingExisting.fingerprint,
+      ) as { title?: unknown } | undefined;
+      if (prev && prev.title !== title) {
+        deleteProv.run(
+          hash,
+          matchingExisting.model,
+          matchingExisting.fingerprint,
+        );
+      }
+    }
+  }
+
+  return { force, plannedNewTitles };
+}
+
+/**
+ * Records immutable `(hash, model, embed_fingerprint) -> title` provenance for
+ * every planned hash that now has committed `content_vectors` under the active
+ * provider identity. Safe to run in `finally` after partial `store.embed()`
+ * failures; skips recording if `embedding_index_state` does not match the
+ * current provider. For `force: true` rebuilds, clears provenance fail-closed
+ * if `store.embed()` threw before returning.
+ */
+export function recordEmbeddingTitleProvenance(
+  store: QMDStore,
+  plan: EmbeddingTitlePlan,
+  options?: { threw?: boolean },
+): void {
+  const expected = resolveExpectedProviderIdentity(store);
+  if (!expected) return;
+  const db = store.internal.db;
+  if (plan.force && options?.threw) {
+    if (tableExists(db, PROVENANCE_TABLE)) {
+      db.exec(`DELETE FROM ${PROVENANCE_TABLE}`);
+    }
+    return;
+  }
+  const currentState = readEmbeddingStateRow(db);
+  if (!currentState || !matchesProviderIdentity(currentState, expected)) {
+    return;
+  }
+  if (!tableExists(db, "content_vectors")) return;
+
+  ensureProvenanceSchema(db);
+  const hasVector = db.prepare(
+    `SELECT 1 FROM content_vectors
+     WHERE hash = ? AND model = ? AND embed_fingerprint = ?
+     LIMIT 1`,
+  );
+  const insertProv = db.prepare(
+    `INSERT OR IGNORE INTO ${PROVENANCE_TABLE} (hash, model, embed_fingerprint, title)
+     VALUES (?, ?, ?, ?)`,
+  );
+  const purgeAll = db.prepare(`DELETE FROM ${PROVENANCE_TABLE}`);
+  const purgeStale = db.prepare(
+    `DELETE FROM ${PROVENANCE_TABLE}
+     WHERE model != ? OR embed_fingerprint != ?`,
+  );
+
+  db.transaction(() => {
+    if (plan.force) {
+      purgeAll.run();
+    } else {
+      purgeStale.run(currentState.model, currentState.fingerprint);
+    }
+    for (const [hash, title] of plan.plannedNewTitles) {
+      if (
+        hasVector.get(hash, currentState.model, currentState.fingerprint) !==
+        undefined
+      ) {
+        insertProv.run(
+          hash,
+          currentState.model,
+          currentState.fingerprint,
+          title,
+        );
+      }
+    }
+  }).immediate();
+}
+
 function collectPendingTargetDocs(
   targetDb: DatabaseSync,
   existingState: EmbeddingIndexStateRow | undefined,
 ): Map<string, PendingTargetDoc> {
   const pendingByHash = new Map<string, PendingTargetDoc>();
-  // Order by path ASC so the first row seen per hash is MIN(path), whose
-  // extractTitle(body, path) QMD uses as the embedding title in store.embed().
+  const titlesByHash = collectCurrentEmbedTitles(targetDb);
+  if (titlesByHash.size === 0) return pendingByHash;
+
   const activeRows = targetDb
     .prepare(
-      `SELECT hash, collection, path, title
+      `SELECT hash, collection
        FROM documents
-       WHERE active = 1
-       ORDER BY hash ASC, path ASC`,
+       WHERE active = 1`,
     )
     .all() as Array<{
     hash?: unknown;
     collection?: unknown;
-    path?: unknown;
-    title?: unknown;
   }>;
   for (const row of activeRows) {
-    if (
-      typeof row.hash !== "string" ||
-      typeof row.collection !== "string" ||
-      typeof row.title !== "string"
-    ) {
+    if (typeof row.hash !== "string" || typeof row.collection !== "string") {
       continue;
     }
+    const title = titlesByHash.get(row.hash);
+    if (title === undefined) continue;
     let entry = pendingByHash.get(row.hash);
     if (!entry) {
-      entry = { collections: new Set<string>(), title: row.title };
+      entry = { collections: new Set<string>(), title };
       pendingByHash.set(row.hash, entry);
     }
     entry.collections.add(row.collection);
@@ -243,42 +536,24 @@ function collectPendingTargetDocs(
 /**
  * Copies already-embedded vectors from compatible read-only source QMD stores
  * into a fresh or `building` `targetStore` strictly for active target documents
- * whose effective embedding input (content hash + extracted title) and provider
- * identity match. Reads each donor within a single read-only SQLite snapshot so
- * concurrent donor writes cannot mix metadata and vector bytes, and leaves
- * `embedding_index_state.status` at `'building'` until QMD's `store.embed()`
- * completes owner verification and promotes the index to `'ready'`.
+ * whose provider identity and recorded embed-time title provenance
+ * (`skill_harness_vector_provenance`) match the target's effective
+ * `extractTitle(body, MIN(path))`. Donor databases without recorded provenance
+ * for a hash are declined so historical in-place edits can never propagate a
+ * vector embedded under a different title. Reads each donor within a single
+ * read-only SQLite snapshot (`BEGIN DEFERRED`), propagates provenance into the
+ * target DB, and leaves `embedding_index_state.status` at `'building'` until
+ * QMD's `store.embed()` completes owner verification and promotes to `'ready'`.
  */
 export async function seedVectorsFromSources(
   targetStore: QMDStore,
   sourceDbPaths: readonly string[],
 ): Promise<VectorSeedResult> {
   if (sourceDbPaths.length === 0) return { seededDocs: 0, seededChunks: 0 };
-  const provider = targetStore.internal.embeddingProvider;
-  if (
-    !provider ||
-    !provider.remote ||
-    provider.dimension === null ||
-    !Number.isInteger(provider.dimension) ||
-    provider.dimension < 1
-  ) {
-    return { seededDocs: 0, seededChunks: 0 };
-  }
-  const dimension = provider.dimension;
+  const expected = resolveExpectedProviderIdentity(targetStore);
+  if (!expected) return { seededDocs: 0, seededChunks: 0 };
+  const dimension = expected.dimension;
   const expectedBytes = dimension * 4;
-  let providerIdentityMaterial: string;
-  try {
-    providerIdentityMaterial = provider.canonicalIdentityMaterial();
-  } catch {
-    return { seededDocs: 0, seededChunks: 0 };
-  }
-  const expected = {
-    providerId: provider.providerId,
-    model: provider.model,
-    dimension,
-    remote: provider.remote,
-    providerIdentityMaterial,
-  };
 
   const targetDb = targetStore.internal.db;
   const targetDbResolved = path.resolve(targetStore.dbPath);
@@ -314,6 +589,7 @@ export async function seedVectorsFromSources(
 
   let targetInitialized =
     targetState !== undefined && targetVecDim === dimension;
+  let targetProvenanceReady = false;
   let seededDocs = 0;
   let seededChunks = 0;
   const collectionIds = new Map<string, number>();
@@ -337,6 +613,10 @@ export async function seedVectorsFromSources(
   };
 
   const ensureTargetInitialized = (sourceState: EmbeddingIndexStateRow) => {
+    if (!targetProvenanceReady) {
+      ensureProvenanceSchema(targetDb);
+      targetProvenanceReady = true;
+    }
     if (targetInitialized) return;
     targetStore.internal.ensureVecTable(dimension);
     ensureTargetEmbeddingStateSchema(targetDb);
@@ -369,13 +649,17 @@ export async function seedVectorsFromSources(
 
   const writeBatch = (
     sourceState: EmbeddingIndexStateRow,
-    batch: Array<{ hash: string; chunks: SeedChunk[] }>,
+    batch: Array<{ hash: string; title: string; chunks: SeedChunk[] }>,
   ) => {
     if (batch.length === 0) return;
     ensureTargetInitialized(sourceState);
     const insertCv = targetDb.prepare(
       `INSERT OR REPLACE INTO content_vectors (hash, seq, pos, model, embed_fingerprint, total_chunks, embedded_at)
        VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    );
+    const insertProv = targetDb.prepare(
+      `INSERT OR REPLACE INTO ${PROVENANCE_TABLE} (hash, model, embed_fingerprint, title)
+       VALUES (?, ?, ?, ?)`,
     );
     const findExistingRow = targetDb.prepare(
       `SELECT id FROM ${VEC_ROWS_TABLE} WHERE hash = ? AND seq = ? AND collection_id = ?`,
@@ -429,6 +713,12 @@ export async function seedVectorsFromSources(
               );
             }
           }
+          insertProv.run(
+            item.hash,
+            sourceState.model,
+            sourceState.fingerprint,
+            item.title,
+          );
         }
       })
       .immediate();
@@ -448,7 +738,7 @@ export async function seedVectorsFromSources(
       sourceStore = await createStore({ dbPath: sourcePath, readOnly: true });
       const sourceDb = sourceStore.internal.db;
       // Hold one read-only SQLite transaction across all donor reads so
-      // embedding identity, document titles, chunk metadata, row IDs, and
+      // embedding identity, title provenance, chunk metadata, row IDs, and
       // vector blobs come from a single consistent point-in-time snapshot.
       sourceDb.exec("BEGIN DEFERRED");
       try {
@@ -467,7 +757,7 @@ export async function seedVectorsFromSources(
           continue;
         }
         if (
-          !tableExists(sourceDb, "documents") ||
+          !tableExists(sourceDb, PROVENANCE_TABLE) ||
           !tableExists(sourceDb, "content_vectors") ||
           !tableExists(sourceDb, VEC_ROWS_TABLE)
         ) {
@@ -476,12 +766,11 @@ export async function seedVectorsFromSources(
         // Verify sqlite-vec can read the partitioned table before querying.
         sourceDb.prepare(`SELECT 1 FROM ${VEC_TABLE} LIMIT 0`).get();
 
-        // Check every document row (active or inactive) for a hash in donor so
-        // reuse only occurs when the donor's extracted title provably equals
-        // the target's effective embedding title (protecting headingless files
-        // whose embedding input prefixes the filename).
-        const selectDonorTitles = sourceDb.prepare(
-          `SELECT title, active FROM documents WHERE hash = ?`,
+        // Strictly require recorded embed-time title provenance matching the
+        // target's effective extractTitle(body, MIN(path)).
+        const selectProvenance = sourceDb.prepare(
+          `SELECT title FROM ${PROVENANCE_TABLE}
+           WHERE hash = ? AND model = ? AND embed_fingerprint = ?`,
         );
         const selectCv = sourceDb.prepare(
           `SELECT hash, seq, pos, model, embed_fingerprint, total_chunks, embedded_at
@@ -496,23 +785,15 @@ export async function seedVectorsFromSources(
           `SELECT embedding FROM ${VEC_TABLE} WHERE rowid = ?`,
         );
 
-        let batch: Array<{ hash: string; chunks: SeedChunk[] }> = [];
+        let batch: Array<{ hash: string; title: string; chunks: SeedChunk[] }> =
+          [];
         for (const [hash, targetDoc] of [...pendingByHash.entries()]) {
-          const donorDocRows = selectDonorTitles.all(hash) as Array<{
-            title?: unknown;
-            active?: unknown;
-          }>;
-          if (donorDocRows.length === 0) continue;
-          let hasActiveMatch = false;
-          let titleConsistent = true;
-          for (const donorDoc of donorDocRows) {
-            if (donorDoc.title !== targetDoc.title) {
-              titleConsistent = false;
-              break;
-            }
-            if (donorDoc.active === 1) hasActiveMatch = true;
-          }
-          if (!hasActiveMatch || !titleConsistent) continue;
+          const provRow = selectProvenance.get(
+            hash,
+            sourceState.model,
+            sourceState.fingerprint,
+          ) as { title?: unknown } | undefined;
+          if (provRow?.title !== targetDoc.title) continue;
 
           const rows = selectCv.all(
             hash,
@@ -569,7 +850,7 @@ export async function seedVectorsFromSources(
             });
           }
           if (!complete) continue;
-          batch.push({ hash, chunks });
+          batch.push({ hash, title: targetDoc.title, chunks });
           if (batch.length >= SEED_BATCH_DOCS) {
             writeBatch(sourceState, batch);
             batch = [];

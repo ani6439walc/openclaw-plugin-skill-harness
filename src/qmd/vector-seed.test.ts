@@ -2,9 +2,13 @@ import { createServer, type Server } from "node:http";
 import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { createStore } from "@wei840222/qmd";
+import { createStore, type QMDStore } from "@wei840222/qmd";
 import { afterEach, describe, expect, it } from "vitest";
-import { seedVectorsFromSources } from "./vector-seed.js";
+import {
+  prepareEmbeddingTitleProvenance,
+  recordEmbeddingTitleProvenance,
+  seedVectorsFromSources,
+} from "./vector-seed.js";
 
 const roots: string[] = [];
 const servers: Server[] = [];
@@ -21,6 +25,22 @@ afterEach(async () => {
     roots.splice(0).map((root) => rm(root, { recursive: true, force: true })),
   );
 });
+
+async function embedWithProvenance(
+  store: QMDStore,
+  options?: { force?: boolean },
+) {
+  const plan = prepareEmbeddingTitleProvenance(store, options);
+  let threw = false;
+  try {
+    return await store.embed(options);
+  } catch (error) {
+    threw = true;
+    throw error;
+  } finally {
+    recordEmbeddingTitleProvenance(store, plan, { threw });
+  }
+}
 
 async function createMockEmbeddingServer() {
   const embeddedInputs: string[] = [];
@@ -103,7 +123,7 @@ async function writeCollectionDocs(
 }
 
 describe("seedVectorsFromSources", () => {
-  it("reuses unchanged vectors, preserves building status, and enforces strict document visibility isolation", async () => {
+  it("reuses unchanged vectors with recorded provenance, preserves building status, and enforces strict document visibility isolation", async () => {
     const root = await mkdtemp(path.join(tmpdir(), "skill-harness-vec-seed-"));
     roots.push(root);
     const server = await createMockEmbeddingServer();
@@ -131,7 +151,7 @@ describe("seedVectorsFromSources", () => {
     });
     try {
       await sourceStore.update();
-      const embedRes = await sourceStore.embed();
+      const embedRes = await embedWithProvenance(sourceStore);
       expect(embedRes.errors).toBe(0);
     } finally {
       await sourceStore.close();
@@ -195,7 +215,7 @@ describe("seedVectorsFromSources", () => {
       },
     });
     try {
-      const embedRes = await targetStore.embed();
+      const embedRes = await embedWithProvenance(targetStore);
       expect(embedRes.errors).toBe(0);
       expect(embedRes.docsProcessed).toBe(2);
       // Only the 2 new-skill docs should hit the remote embedding endpoint.
@@ -220,7 +240,7 @@ describe("seedVectorsFromSources", () => {
     }
   });
 
-  it("safely falls back when source databases are missing, corrupt, or incompatible", async () => {
+  it("safely falls back when source databases are missing, corrupt, legacy without provenance, or incompatible", async () => {
     const root = await mkdtemp(path.join(tmpdir(), "skill-harness-vec-bad-"));
     roots.push(root);
     const server = await createMockEmbeddingServer();
@@ -228,6 +248,36 @@ describe("seedVectorsFromSources", () => {
     // Corrupt file
     const corruptPath = path.join(root, "corrupt.sqlite");
     await writeFile(corruptPath, "not a sqlite database at all", "utf8");
+
+    // Legacy source embedded without skill_harness_vector_provenance
+    const legacyDocs = await writeCollectionDocs(
+      path.join(root, "legacy-docs"),
+      {
+        "meta/shared/meta.md": "# shared\nShared metadata\n",
+      },
+    );
+    const legacyPath = path.join(root, "legacy.sqlite");
+    const legacyStore = await createStore({
+      dbPath: legacyPath,
+      config: {
+        collections: legacyDocs,
+        models: {
+          embed_api_url: server.baseUrl,
+          embed_api_model: "text-embedding-3-small",
+          embed_api_key: "k-legacy",
+          embed_dimension: 32,
+          generate_api_url: server.baseUrl,
+          generate_api_model: "gpt-4o-mini",
+          generate_api_key: "k-legacy",
+        },
+      },
+    });
+    try {
+      await legacyStore.update();
+      await legacyStore.embed();
+    } finally {
+      await legacyStore.close();
+    }
 
     // Incompatible dimension source (dimension 16 vs target dimension 32)
     const incompatDocs = await writeCollectionDocs(
@@ -254,7 +304,7 @@ describe("seedVectorsFromSources", () => {
     });
     try {
       await incompatStore.update();
-      await incompatStore.embed();
+      await embedWithProvenance(incompatStore);
     } finally {
       await incompatStore.close();
     }
@@ -284,11 +334,12 @@ describe("seedVectorsFromSources", () => {
       const seeded = await seedVectorsFromSources(targetStore, [
         path.join(root, "does-not-exist.sqlite"),
         corruptPath,
+        legacyPath,
         incompatPath,
       ]);
       expect(seeded).toEqual({ seededDocs: 0, seededChunks: 0 });
       // Target DB must remain clean so normal full embed succeeds.
-      const embedRes = await targetStore.embed();
+      const embedRes = await embedWithProvenance(targetStore);
       expect(embedRes.errors).toBe(0);
       expect(embedRes.docsProcessed).toBe(1);
     } finally {
@@ -296,8 +347,10 @@ describe("seedVectorsFromSources", () => {
     }
   });
 
-  it("declines reuse when identical headingless content has a different filename title or ambiguous donor titles", async () => {
-    const root = await mkdtemp(path.join(tmpdir(), "skill-harness-vec-title-"));
+  it("declines stale-title reuse after in-place edit of MIN(path) headingless duplicate", async () => {
+    const root = await mkdtemp(
+      path.join(tmpdir(), "skill-harness-vec-title-edit-"),
+    );
     roots.push(root);
     const server = await createMockEmbeddingServer();
     const sharedHeadinglessBody = "Checklist without any markdown heading.\n";
@@ -329,71 +382,110 @@ describe("seedVectorsFromSources", () => {
       };
     };
 
-    // Donor 1: headingless file named alpha.md (QMD title = "alpha")
-    const donor1Docs = await writeRefCollections(path.join(root, "d1"), {
-      "s1/alpha.md": sharedHeadinglessBody,
-    });
-    const donor1Path = path.join(root, "donor1.sqlite");
-    const donor1 = await createStore({
-      dbPath: donor1Path,
-      config: { collections: donor1Docs, models },
-    });
-    try {
-      await donor1.update();
-      expect((await donor1.embed()).errors).toBe(0);
-    } finally {
-      await donor1.close();
-    }
-
-    // Donor 2: two files with the SAME content hash and different titles
-    // ("alpha" and "beta") -> ambiguous title provenance, must be declined.
-    const donor2Docs = await writeRefCollections(path.join(root, "d2"), {
+    // Step 1: Donor indexes identical headingless alpha.md + beta.md.
+    // QMD picks MIN(path) = s1/alpha.md -> embeds shared hash with title "alpha".
+    const donorDocsRoot = path.join(root, "donor-docs");
+    const donorDocs = await writeRefCollections(donorDocsRoot, {
       "s1/alpha.md": sharedHeadinglessBody,
       "s1/beta.md": sharedHeadinglessBody,
     });
-    const donor2Path = path.join(root, "donor2.sqlite");
-    const donor2 = await createStore({
-      dbPath: donor2Path,
-      config: {
-        collections: donor2Docs,
-        models: { ...models, embed_api_key: "title-key-2" },
-      },
+    const donorPath = path.join(root, "donor.sqlite");
+    const donor = await createStore({
+      dbPath: donorPath,
+      config: { collections: donorDocs, models },
     });
     try {
-      await donor2.update();
-      expect((await donor2.embed()).errors).toBe(0);
+      await donor.update();
+      expect((await embedWithProvenance(donor)).errors).toBe(0);
+      expect(server.embeddedInputs).toHaveLength(1);
+      expect(server.embeddedInputs[0]).toContain("alpha");
+
+      // Step 2: Edit alpha.md IN PLACE so its row moves to a new hash while
+      // beta.md remains the SOLE active row on the old hash (retaining QMD's
+      // old "alpha"-prefixed vector via reusable-seq).
+      await writeFile(
+        path.join(donorDocsRoot, "references", "s1/alpha.md"),
+        "Completely different edited alpha content.\n",
+        "utf8",
+      );
+      await donor.update();
+      expect((await embedWithProvenance(donor)).errors).toBe(0);
+
+      // Verify beta.md is now the only document row for the old hash, yet
+      // provenance still records "alpha".
+      const betaRow = donor.internal.db
+        .prepare("SELECT hash, title FROM documents WHERE path = 's1/beta.md'")
+        .get() as { hash: string; title: string };
+      expect(betaRow.title).toBe("beta");
+      const allRowsForOldHash = donor.internal.db
+        .prepare("SELECT path, title FROM documents WHERE hash = ?")
+        .all(betaRow.hash) as Array<{ path: string; title: string }>;
+      expect(allRowsForOldHash).toEqual([
+        { path: "s1/beta.md", title: "beta" },
+      ]);
+      const provRow = donor.internal.db
+        .prepare(
+          "SELECT title FROM skill_harness_vector_provenance WHERE hash = ?",
+        )
+        .get(betaRow.hash) as { title: string };
+      expect(provRow.title).toBe("alpha");
     } finally {
-      await donor2.close();
+      await donor.close();
     }
     server.reset();
 
-    // Target: same headingless content stored as beta.md (QMD title = "beta")
-    const targetDocs = await writeRefCollections(path.join(root, "tgt"), {
+    // Step 3: Fresh target with beta.md (same old hash, target title = "beta")
+    // MUST decline the stale "alpha"-prefixed donor vector and embed with "beta".
+    const betaTargetDocs = await writeRefCollections(path.join(root, "tgt-b"), {
       "s1/beta.md": sharedHeadinglessBody,
     });
-    const targetPath = path.join(root, "target.sqlite");
-    const target = await createStore({
-      dbPath: targetPath,
+    const betaTargetPath = path.join(root, "target-beta.sqlite");
+    const betaTarget = await createStore({
+      dbPath: betaTargetPath,
       config: {
-        collections: targetDocs,
-        models: { ...models, embed_api_key: "title-key-3" },
+        collections: betaTargetDocs,
+        models: { ...models, embed_api_key: "title-key-beta" },
       },
     });
     try {
-      await target.update();
-      const seeded = await seedVectorsFromSources(target, [
-        donor1Path,
-        donor2Path,
-      ]);
+      await betaTarget.update();
+      const seeded = await seedVectorsFromSources(betaTarget, [donorPath]);
       expect(seeded).toEqual({ seededDocs: 0, seededChunks: 0 });
-      const embedRes = await target.embed();
+      const embedRes = await embedWithProvenance(betaTarget);
       expect(embedRes.errors).toBe(0);
       expect(embedRes.docsProcessed).toBe(1);
-      // Verify QMD embedded with the target's own "beta" title prefix.
       expect(server.embeddedInputs).toHaveLength(1);
       expect(server.embeddedInputs[0]).toContain("beta");
     } finally {
-      await target.close();
+      await betaTarget.close();
+    }
+    server.reset();
+
+    // Step 4: Fresh target with alpha.md (same old hash, target title = "alpha")
+    // CAN safely reuse the donor vector because provenance proves title === "alpha".
+    const alphaTargetDocs = await writeRefCollections(
+      path.join(root, "tgt-a"),
+      {
+        "s1/alpha.md": sharedHeadinglessBody,
+      },
+    );
+    const alphaTargetPath = path.join(root, "target-alpha.sqlite");
+    const alphaTarget = await createStore({
+      dbPath: alphaTargetPath,
+      config: {
+        collections: alphaTargetDocs,
+        models: { ...models, embed_api_key: "title-key-alpha" },
+      },
+    });
+    try {
+      await alphaTarget.update();
+      const seeded = await seedVectorsFromSources(alphaTarget, [donorPath]);
+      expect(seeded).toEqual({ seededDocs: 1, seededChunks: 1 });
+      const embedRes = await embedWithProvenance(alphaTarget);
+      expect(embedRes.errors).toBe(0);
+      expect(server.embeddedInputs).toHaveLength(0);
+    } finally {
+      await alphaTarget.close();
     }
   });
 
@@ -421,7 +513,7 @@ describe("seedVectorsFromSources", () => {
     });
     try {
       await donor.update();
-      expect((await donor.embed()).errors).toBe(0);
+      expect((await embedWithProvenance(donor)).errors).toBe(0);
     } finally {
       await donor.close();
     }
@@ -484,7 +576,7 @@ describe("seedVectorsFromSources", () => {
     });
     try {
       await donor.update();
-      expect((await donor.embed()).errors).toBe(0);
+      expect((await embedWithProvenance(donor)).errors).toBe(0);
     } finally {
       await donor.close();
     }
@@ -504,7 +596,7 @@ describe("seedVectorsFromSources", () => {
     });
     try {
       await target.update();
-      expect((await target.embed()).errors).toBe(0);
+      expect((await embedWithProvenance(target)).errors).toBe(0);
       await writeCollectionDocs(targetDocsRoot, {
         "meta/s2/meta.md": "# s2\nSecond skill\n",
       });
@@ -520,6 +612,100 @@ describe("seedVectorsFromSources", () => {
       expect(status.needsEmbedding).toBe(1);
     } finally {
       await target.close();
+    }
+  });
+
+  it("invalidates provenance when a partially embedded hash changes MIN(path) title or a forced rebuild throws", async () => {
+    const root = await mkdtemp(
+      path.join(tmpdir(), "skill-harness-vec-prov-inv-"),
+    );
+    roots.push(root);
+    const server = await createMockEmbeddingServer();
+    const models = {
+      embed_api_url: server.baseUrl,
+      embed_api_model: "text-embedding-3-small",
+      embed_api_key: "prov-inv-key",
+      embed_dimension: 32,
+      generate_api_url: server.baseUrl,
+      generate_api_model: "gpt-4o-mini",
+      generate_api_key: "prov-inv-key",
+    };
+
+    const docsRoot = path.join(root, "docs");
+    const body = "Shared headingless body for partial invalidation test.\n";
+    await mkdir(path.join(docsRoot, "references", "s1"), { recursive: true });
+    await writeFile(
+      path.join(docsRoot, "references", "s1", "alpha.md"),
+      body,
+      "utf8",
+    );
+    await writeFile(
+      path.join(docsRoot, "references", "s1", "beta.md"),
+      body,
+      "utf8",
+    );
+    const collections = {
+      "skill-references": {
+        path: path.join(docsRoot, "references"),
+        pattern: "**/*",
+      },
+    };
+    const dbPath = path.join(root, "donor.sqlite");
+    const donor = await createStore({
+      dbPath,
+      config: { collections, models },
+    });
+    try {
+      await donor.update();
+      expect((await embedWithProvenance(donor)).errors).toBe(0);
+      const docRow = donor.internal.db
+        .prepare("SELECT hash FROM documents WHERE path = 's1/beta.md'")
+        .get() as { hash: string };
+
+      // Simulate a partially embedded 2-chunk hash (seq=0 present, total_chunks=2)
+      // whose MIN(path) changes from alpha.md to beta.md before seq=1 is embedded.
+      donor.internal.db
+        .prepare(
+          "UPDATE content_vectors SET total_chunks = 2 WHERE hash = ? AND seq = 0",
+        )
+        .run(docRow.hash);
+      await writeFile(
+        path.join(docsRoot, "references", "s1", "alpha.md"),
+        "Edited alpha body moving alpha off the shared hash.\n",
+        "utf8",
+      );
+      await donor.update();
+      const partialPlan = prepareEmbeddingTitleProvenance(donor);
+      expect(partialPlan.plannedNewTitles.has(docRow.hash)).toBe(false);
+      const provAfterPartial = donor.internal.db
+        .prepare(
+          "SELECT title FROM skill_harness_vector_provenance WHERE hash = ?",
+        )
+        .get(docRow.hash);
+      expect(provAfterPartial).toBeUndefined();
+
+      // Verify force: true throw clears provenance fail-closed instead of recording stale titles.
+      donor.internal.db
+        .prepare(
+          "UPDATE content_vectors SET total_chunks = 1 WHERE hash = ? AND seq = 0",
+        )
+        .run(docRow.hash);
+      expect((await embedWithProvenance(donor, { force: true })).errors).toBe(
+        0,
+      );
+      const provAfterForce = donor.internal.db
+        .prepare("SELECT COUNT(*) AS cnt FROM skill_harness_vector_provenance")
+        .get() as { cnt: number };
+      expect(provAfterForce.cnt).toBeGreaterThan(0);
+
+      const forcePlan = prepareEmbeddingTitleProvenance(donor, { force: true });
+      recordEmbeddingTitleProvenance(donor, forcePlan, { threw: true });
+      const provAfterThrow = donor.internal.db
+        .prepare("SELECT COUNT(*) AS cnt FROM skill_harness_vector_provenance")
+        .get() as { cnt: number };
+      expect(provAfterThrow.cnt).toBe(0);
+    } finally {
+      await donor.close();
     }
   });
 });

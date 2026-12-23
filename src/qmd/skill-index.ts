@@ -28,6 +28,10 @@ import { weightedReciprocalRankFusion } from "./rrf.js";
 import { createSkillIndexGc } from "./skill-index-gc.js";
 import { updateIndexInWorker } from "./index-update.js";
 import {
+  prepareEmbeddingTitleProvenance,
+  recordEmbeddingTitleProvenance,
+} from "./vector-seed.js";
+import {
   catalogSignature,
   skillsForCatalog,
   snapshotSkillSegment,
@@ -1702,6 +1706,14 @@ export function createSkillQmdIndex(params: {
             state.status = "ready";
             if (admissionStopped) return true;
             phase = "embed";
+            // Record exact embed-time title provenance for newly embedded
+            // hashes so future incremental seeding never reuses a stale title
+            // across in-place edits of duplicate-content files.
+            const titlePlan = !lease
+              ? prepareEmbeddingTitleProvenance(store, {
+                  force: state.forceEmbeddingRebuild,
+                })
+              : undefined;
             // Closing the writer aborts QMD's internal provider closeController
             // so in-flight HTTP embedding requests interrupt on shutdown/disposal.
             const embedAbortListener =
@@ -1710,12 +1722,25 @@ export function createSkillQmdIndex(params: {
                 void writer?.close().catch(() => undefined);
               });
             let embedResult: Awaited<ReturnType<QMDStore["embed"]>>;
+            let embedThrew = false;
             try {
               embedResult = await store.embed(
                 state.forceEmbeddingRebuild ? { force: true } : undefined,
               );
+            } catch (error) {
+              embedThrew = true;
+              throw error;
             } finally {
               embedAbortListener?.[Symbol.dispose]();
+              if (titlePlan && !admissionStopped && !refreshSignal.aborted) {
+                try {
+                  recordEmbeddingTitleProvenance(store, titlePlan, {
+                    threw: embedThrew,
+                  });
+                } catch {
+                  // Fail-closed: omitting provenance only declines future reuse.
+                }
+              }
             }
             if (admissionStopped) return true;
             state.forceEmbeddingRebuild = false;
