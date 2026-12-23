@@ -91,7 +91,7 @@ The reviewer works with staged snapshots in a temporary workspace. It receives r
 
 ## Installation and setup
 
-Use OpenClaw **2026.12.15**, Node.js **26.12.1 or later**, and the pnpm version declared in [package.json](package.json). `package.json#openclaw.compat.minGatewayVersion` specifies the minimum compatible Gateway and the package pins its peer dependency to this release. Development CI uses Node.js 26.
+Use OpenClaw **2026.12.18**, Node.js **26.12.1 or later**, and the pnpm version declared in [package.json](package.json). `package.json#openclaw.compat.minGatewayVersion` specifies the minimum compatible Gateway and the package pins its peer dependency to this release. Development CI uses Node.js 26.
 
 ### Upgrade an existing installation
 
