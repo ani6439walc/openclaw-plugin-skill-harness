@@ -1798,3 +1798,574 @@ describe("Voyage SDK upgrade", () => {
     }
   }, 30_000);
 });
+
+describe("incremental vector reuse and reload drain", () => {
+  it("reuses unchanged vectors across 5 agents when 1 shared skill changes, isolates per-agent visibility, and survives corrupt seed fallback", async () => {
+    const root = await mkdtemp(
+      path.join(tmpdir(), "skill-harness-incremental-5agents-"),
+    );
+    roots.push(root);
+    const fixture = await createEmbeddingFixture();
+
+    const sharedSkills = await Promise.all([
+      createSkill({
+        name: "shared-alpha",
+        description: "Alpha shared workflow",
+        body: "Alpha shared workflow details.",
+      }),
+      createSkill({
+        name: "shared-beta",
+        description: "Beta shared workflow",
+        body: "Beta shared workflow details.",
+      }),
+      createSkill({
+        name: "shared-gamma",
+        description: "Gamma shared workflow",
+        body: "Gamma shared workflow details.",
+      }),
+    ]);
+    const agentIds = ["main", "restricted", "explore", "gate", "librarian"];
+    const uniqueSkills = await Promise.all(
+      agentIds.map((id) =>
+        createSkill({
+          name: `private-${id}`,
+          description: `Private workflow for ${id}`,
+          body: `Exclusive private token ${id}onlymarker.`,
+        }),
+      ),
+    );
+
+    let apiKey = "phase-1-key";
+    const config = (): ResolvedQmdConfig => ({
+      timeoutMs: 10_000,
+      embedding: {
+        baseUrl: fixture.baseUrl,
+        model: "text-embedding-3-small",
+        apiKey,
+        dimension: 32,
+      },
+      expansion: {
+        baseUrl: fixture.baseUrl,
+        model: "gpt-4o-mini",
+        apiKey,
+      },
+    });
+
+    const waitUntil = async (
+      predicate: () => boolean | Promise<boolean>,
+      label: string,
+      timeoutMs = 20_000,
+    ) => {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        if (await predicate()) return;
+        await scheduler.wait(25);
+      }
+      throw new Error(`Timed out waiting for ${label}`);
+    };
+
+    const index = createSkillQmdIndex({
+      dataRoot: root,
+      config,
+    });
+    try {
+      for (const [i, agentId] of agentIds.entries()) {
+        index.schedule(agentId, {
+          skills: [...sharedSkills, uniqueSkills[i]!],
+          sourceRoots: [path.dirname(sharedSkills[0]!.location)],
+        });
+      }
+      await waitUntil(
+        () => agentIds.every((id) => index.getStatus(id) === "ready"),
+        "initial 5-agent build",
+      );
+      await waitUntil(async () => {
+        const mappingsDir = path.join(root, "qmd", "skills", "agents");
+        const files = await readdir(mappingsDir).catch(() => []);
+        if (files.length < agentIds.length) return false;
+        for (const id of agentIds) {
+          const mapping = JSON.parse(
+            await readFile(path.join(mappingsDir, `${id}.json`), "utf8"),
+          ) as { fingerprint: string };
+          const snap = readSnapshotMetadata(
+            path.join(root, "qmd", "skills", "indexes", mapping.fingerprint),
+          );
+          if (!snap?.ready) return false;
+        }
+        return true;
+      }, "initial snapshots ready");
+
+      // Rotate API key so QMD's process-local embedding cache cannot hide misses.
+      apiKey = "phase-2-distinct-key";
+      fixture.inputs.length = 0;
+      fixture.requests.length = 0;
+
+      // Add 1 new shared skill across all 5 agents -> triggers 5 new fingerprints.
+      const addedSkill = await createSkill({
+        name: "shared-delta",
+        description: "Delta newly added skill",
+        body: "Delta unique body content.",
+      });
+      for (const [i, agentId] of agentIds.entries()) {
+        index.schedule(agentId, {
+          skills: [...sharedSkills, addedSkill, uniqueSkills[i]!],
+          sourceRoots: [path.dirname(sharedSkills[0]!.location)],
+        });
+      }
+      await waitUntil(async () => {
+        for (const id of agentIds) {
+          const mapping = JSON.parse(
+            await readFile(
+              path.join(root, "qmd", "skills", "agents", `${id}.json`),
+              "utf8",
+            ),
+          ) as { fingerprint: string; allowedSkillNames: string[] };
+          if (!mapping.allowedSkillNames.includes("shared-delta")) return false;
+          const snap = readSnapshotMetadata(
+            path.join(root, "qmd", "skills", "indexes", mapping.fingerprint),
+          );
+          if (!snap?.ready) return false;
+        }
+        return true;
+      }, "incremental 5-agent rebuild");
+
+      // ONLY shared-delta (meta + body) should have been sent to remote embed API.
+      const embeddedTexts = fixture.inputs.flat();
+      expect(embeddedTexts.length).toBeGreaterThan(0);
+      expect(
+        embeddedTexts.every(
+          (text) =>
+            text.includes("shared-delta") ||
+            text.includes("Delta newly added") ||
+            text.includes("Delta unique body"),
+        ),
+      ).toBe(true);
+      expect(
+        embeddedTexts.some((text) => text.includes("Alpha shared workflow")),
+      ).toBe(false);
+      expect(embeddedTexts.some((text) => text.includes("onlymarker"))).toBe(
+        false,
+      );
+
+      // Strict per-agent isolation: librarian must NOT retrieve main's private skill.
+      const libMapping = JSON.parse(
+        await readFile(
+          path.join(root, "qmd", "skills", "agents", "librarian.json"),
+          "utf8",
+        ),
+      ) as { fingerprint: string };
+      const libStore = await createStore({
+        dbPath: path.join(
+          root,
+          "qmd",
+          "skills",
+          "indexes",
+          libMapping.fingerprint,
+          "skill-search.sqlite",
+        ),
+        readOnly: true,
+        config: {
+          models: {
+            embed_api_url: fixture.baseUrl,
+            embed_api_model: "text-embedding-3-small",
+            embed_api_key: apiKey,
+            embed_dimension: 32,
+          },
+        },
+      });
+      try {
+        const hits = await libStore.searchVector("mainonlymarker");
+        expect(
+          hits.every((hit) => !hit.filepath.includes("private-main")),
+        ).toBe(true);
+        const ownHits = await libStore.searchVector("Delta unique body");
+        expect(
+          ownHits.some((hit) => hit.filepath.includes("shared-delta")),
+        ).toBe(true);
+      } finally {
+        await libStore.close();
+      }
+
+      // Corrupt every existing index DB on disk, then trigger a new catalog for main.
+      // Rebuild must safely fall back to full embedding without failing.
+      const indexesDir = path.join(root, "qmd", "skills", "indexes");
+      for (const entry of await readdir(indexesDir)) {
+        if (!/^[a-f0-9]{64}$/u.test(entry)) continue;
+        await writeFile(
+          path.join(indexesDir, entry, "skill-search.sqlite"),
+          "corrupted sqlite bytes",
+          "utf8",
+        );
+      }
+      apiKey = "phase-3-corrupt-fallback-key";
+      fixture.inputs.length = 0;
+      const fallbackSkill = await createSkill({
+        name: "shared-epsilon",
+        description: "Epsilon fallback skill",
+        body: "Epsilon fallback content.",
+      });
+      index.schedule("main", {
+        skills: [sharedSkills[0]!, fallbackSkill, uniqueSkills[0]!],
+        sourceRoots: [path.dirname(sharedSkills[0]!.location)],
+      });
+      await waitUntil(async () => {
+        const mapping = JSON.parse(
+          await readFile(
+            path.join(root, "qmd", "skills", "agents", "main.json"),
+            "utf8",
+          ),
+        ) as { fingerprint: string; allowedSkillNames: string[] };
+        if (!mapping.allowedSkillNames.includes("shared-epsilon")) return false;
+        const snap = readSnapshotMetadata(
+          path.join(root, "qmd", "skills", "indexes", mapping.fingerprint),
+        );
+        return snap?.ready === true;
+      }, "corrupt seed fallback rebuild");
+      // All 3 skills (6 docs) were embedded cleanly via full fallback.
+      expect(fixture.inputs.flat().length).toBeGreaterThanOrEqual(6);
+    } finally {
+      await index.close();
+    }
+  }, 45_000);
+
+  it("preserves already-embedded vectors on retry after partial EMBEDDING_INCOMPLETE", async () => {
+    const root = await mkdtemp(
+      path.join(tmpdir(), "skill-harness-partial-resume-"),
+    );
+    roots.push(root);
+
+    // 17 skills = 34 docs -> QMD embeds batch 1 (32 docs) then batch 2 (2 docs).
+    const skills = await Promise.all(
+      Array.from({ length: 17 }, (_, i) =>
+        createSkill({
+          name: `resume-skill-${i}`,
+          description: `Resume skill ${i}`,
+          body: `Resume workflow body number ${i}.`,
+        }),
+      ),
+    );
+
+    let failAfterFirstBatch = true;
+    let batchesSucceeded = 0;
+    const resumedInputs: string[] = [];
+    const server = createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (c: Buffer) => chunks.push(c));
+      req.on("end", () => {
+        if (req.method !== "POST" || req.url !== "/v1/embeddings") {
+          res.writeHead(404).end();
+          return;
+        }
+        const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
+          input: string[];
+          model: string;
+          dimensions?: number;
+        };
+        const batch = Array.isArray(parsed.input) ? parsed.input : [];
+        if (failAfterFirstBatch && batchesSucceeded >= 1) {
+          // Non-retryable 400 makes batch 2 fail fast while batch 1 stays committed.
+          res.writeHead(400, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify({ error: { message: "simulated partial failure" } }),
+          );
+          return;
+        }
+        if (!failAfterFirstBatch) {
+          resumedInputs.push(...batch);
+        }
+        batchesSucceeded += 1;
+        const dim = parsed.dimensions ?? 32;
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            object: "list",
+            model: parsed.model,
+            data: batch.map((text, index) => ({
+              object: "embedding",
+              index,
+              embedding: Array.from(
+                { length: dim },
+                (_, offset) => ((text.length + offset + 1) % 97) / 97,
+              ),
+            })),
+            usage: { prompt_tokens: 10, total_tokens: 10 },
+          }),
+        );
+      });
+    });
+    servers.push(server);
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(0, "127.0.0.1", () => resolve());
+    });
+    const addr = server.address();
+    if (!addr || typeof addr === "string") throw new Error("missing address");
+    const baseUrl = `http://127.0.0.1:${addr.port}/v1`;
+
+    const scheduledTimers: Array<{ callback: () => void; delayMs: number }> =
+      [];
+    let now = 10_000;
+    const config: ResolvedQmdConfig = {
+      timeoutMs: 10_000,
+      embedding: {
+        baseUrl,
+        model: "text-embedding-3-small",
+        apiKey: "resume-key-1",
+        dimension: 32,
+      },
+      expansion: {
+        baseUrl,
+        model: "gpt-4o-mini",
+        apiKey: "resume-key-1",
+      },
+    };
+    let activeCalls = 0;
+    const runInBackgroundContext = <T>(run: () => T): T => {
+      activeCalls += 1;
+      const res = run();
+      if (res && typeof (res as PromiseLike<unknown>).then === "function") {
+        return Promise.resolve(res).finally(() => {
+          activeCalls -= 1;
+        }) as T;
+      }
+      activeCalls -= 1;
+      return res;
+    };
+
+    const index = createSkillQmdIndex({
+      dataRoot: root,
+      config: () => config,
+      runInBackgroundContext,
+      nowMs: () => now,
+      setTimer: (callback, delayMs) => {
+        const entry = { callback, delayMs };
+        scheduledTimers.push(entry);
+        return entry;
+      },
+      clearTimer: (timer) => {
+        const i = scheduledTimers.indexOf(
+          timer as { callback: () => void; delayMs: number },
+        );
+        if (i >= 0) scheduledTimers.splice(i, 1);
+      },
+    });
+    const waitUntil = async (
+      predicate: () => boolean | Promise<boolean>,
+      label: string,
+      timeoutMs = 20_000,
+    ) => {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        if (await predicate()) return;
+        await scheduler.wait(25);
+      }
+      throw new Error(`Timed out waiting for ${label}`);
+    };
+    try {
+      index.schedule("main", {
+        skills,
+        sourceRoots: [path.dirname(skills[0]!.location)],
+      });
+      await waitUntil(
+        () => activeCalls === 0 && scheduledTimers.length === 1,
+        "partial embed handoff to retryTimer",
+      );
+      expect(batchesSucceeded).toBe(1);
+
+      // Clear failures and rotate API key so process-local cache cannot hide misses.
+      failAfterFirstBatch = false;
+      config.embedding.apiKey = "resume-key-2";
+
+      now += scheduledTimers[0]!.delayMs;
+      const retry = scheduledTimers.shift()!;
+      retry.callback();
+
+      await waitUntil(async () => {
+        const mapping = JSON.parse(
+          await readFile(
+            path.join(root, "qmd", "skills", "agents", "main.json"),
+            "utf8",
+          ),
+        ) as { fingerprint: string };
+        const snap = readSnapshotMetadata(
+          path.join(root, "qmd", "skills", "indexes", mapping.fingerprint),
+        );
+        return activeCalls === 0 && snap?.ready === true;
+      }, "resumed embed completion");
+
+      // Only the 2 unembedded docs from batch 2 should have been sent (NOT all 34).
+      expect(resumedInputs.length).toBeGreaterThan(0);
+      expect(resumedInputs.length).toBeLessThanOrEqual(2);
+    } finally {
+      await index.close();
+    }
+  }, 30_000);
+
+  it("drains cleanly for hot-reload during incremental rebuild and aborts in-flight embed on close", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "skill-harness-drain-"));
+    roots.push(root);
+    const fixture = await createEmbeddingFixture();
+    const skillA = await createSkill({
+      name: "drain-alpha",
+      description: "Drain alpha",
+      body: "Drain alpha body",
+    });
+    const skillB = await createSkill({
+      name: "drain-beta",
+      description: "Drain beta",
+      body: "Drain beta body",
+    });
+
+    // Track active background calls matching OpenClaw's waitForIdle drain contract.
+    let activeCalls = 0;
+    let peakCalls = 0;
+    const waiters = new Set<() => void>();
+    const runInBackgroundContext = <T>(run: () => T): T => {
+      activeCalls += 1;
+      if (activeCalls > peakCalls) peakCalls = activeCalls;
+      const release = () => {
+        activeCalls -= 1;
+        if (activeCalls === 0) {
+          for (const wake of waiters) wake();
+        }
+      };
+      try {
+        const result = run();
+        if (
+          result &&
+          typeof (result as PromiseLike<unknown>).then === "function"
+        ) {
+          return Promise.resolve(result).finally(release) as T;
+        }
+        release();
+        return result;
+      } catch (error) {
+        release();
+        throw error;
+      }
+    };
+    const waitForIdle = (budgetMs: number) =>
+      new Promise<void>((resolve, reject) => {
+        if (activeCalls === 0) {
+          resolve();
+          return;
+        }
+        const timer = setTimeout(() => {
+          waiters.delete(onIdle);
+          reject(
+            new Error(`Plugin still has active calls after ${budgetMs}ms`),
+          );
+        }, budgetMs);
+        const onIdle = () => {
+          clearTimeout(timer);
+          waiters.delete(onIdle);
+          resolve();
+        };
+        waiters.add(onIdle);
+      });
+
+    const config: ResolvedQmdConfig = {
+      timeoutMs: 10_000,
+      embedding: {
+        baseUrl: fixture.baseUrl,
+        model: "text-embedding-3-small",
+        apiKey: "drain-key-1",
+        dimension: 32,
+      },
+      expansion: {
+        baseUrl: fixture.baseUrl,
+        model: "gpt-4o-mini",
+        apiKey: "drain-key-1",
+      },
+    };
+    const index = createSkillQmdIndex({
+      dataRoot: root,
+      config: () => config,
+      runInBackgroundContext,
+    });
+    try {
+      index.schedule("main", {
+        skills: [skillA],
+        sourceRoots: [path.dirname(skillA.location)],
+      });
+      await waitForIdle(10_000);
+
+      // Trigger incremental rebuild + repeated ticks and verify hot-reload drain succeeds promptly.
+      config.embedding.apiKey = "drain-key-2";
+      peakCalls = 0;
+      index.schedule("main", {
+        skills: [skillA, skillB],
+        sourceRoots: [path.dirname(skillA.location)],
+      });
+      index.schedule("main", {
+        skills: [skillA, skillB],
+        sourceRoots: [path.dirname(skillA.location)],
+      });
+      index.schedule("main", {
+        skills: [skillA, skillB],
+        sourceRoots: [path.dirname(skillA.location)],
+      });
+      await waitForIdle(10_000);
+      expect(activeCalls).toBe(0);
+    } finally {
+      await index.close();
+    }
+
+    // Verify stopAdmission/close aborts a hanging remote embed request promptly.
+    let hangingSocketClosed = false;
+    let requestReceived!: () => void;
+    const gotRequest = new Promise<void>((resolve) => {
+      requestReceived = resolve;
+    });
+    const hangingServer = createServer((req, res) => {
+      req.resume();
+      requestReceived();
+      res.on("close", () => {
+        hangingSocketClosed = true;
+      });
+      // Intentionally never send headers/body until aborted.
+    });
+    servers.push(hangingServer);
+    await new Promise<void>((resolve, reject) => {
+      hangingServer.once("error", reject);
+      hangingServer.listen(0, "127.0.0.1", () => resolve());
+    });
+    const hangAddr = hangingServer.address();
+    if (!hangAddr || typeof hangAddr === "string")
+      throw new Error("missing hang address");
+
+    const hangRoot = await mkdtemp(path.join(tmpdir(), "skill-harness-hang-"));
+    roots.push(hangRoot);
+    const hangIndex = createSkillQmdIndex({
+      dataRoot: hangRoot,
+      config: () => ({
+        timeoutMs: 30_000,
+        embedding: {
+          baseUrl: `http://127.0.0.1:${hangAddr.port}/v1`,
+          model: "text-embedding-3-small",
+          apiKey: "hang-key",
+          dimension: 32,
+        },
+        expansion: {
+          baseUrl: `http://127.0.0.1:${hangAddr.port}/v1`,
+          model: "gpt-4o-mini",
+          apiKey: "hang-key",
+        },
+      }),
+    });
+    hangIndex.schedule("main", {
+      skills: [skillA],
+      sourceRoots: [path.dirname(skillA.location)],
+    });
+    await gotRequest;
+    const closeStart = Date.now();
+    await hangIndex.close();
+    const closeElapsed = Date.now() - closeStart;
+    expect(closeElapsed).toBeLessThan(5_000);
+    const socketDeadline = Date.now() + 2_000;
+    while (!hangingSocketClosed && Date.now() < socketDeadline) {
+      await scheduler.wait(10);
+    }
+    expect(hangingSocketClosed).toBe(true);
+  }, 30_000);
+});

@@ -2637,4 +2637,200 @@ describe("qmd skill connection lifecycle", () => {
       await rm(root, { recursive: true, force: true });
     }
   });
+
+  it("does not stack active background context calls or re-loop across repeated unchanged refresh ticks", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "skill-harness-nostack-"));
+    roots.push(root);
+    const shared = await createSkillFixture({
+      name: "shared-a",
+      description: "Shared skill",
+      body: "Shared body",
+    });
+    const agents = ["main", "restricted", "explore", "gate", "librarian"];
+    const uniqueSkills = await Promise.all(
+      agents.map((id) =>
+        createSkillFixture({
+          name: `only-${id}`,
+          description: `Only ${id}`,
+          body: `Body ${id}`,
+        }),
+      ),
+    );
+
+    const embedResolvers: Array<() => void> = [];
+    let embedCalls = 0;
+    let activeBgCalls = 0;
+    let peakBgCalls = 0;
+    const runInBackgroundContext = <T>(run: () => T): T => {
+      activeBgCalls += 1;
+      if (activeBgCalls > peakBgCalls) peakBgCalls = activeBgCalls;
+      try {
+        const result = run();
+        if (
+          result &&
+          typeof (result as PromiseLike<unknown>).then === "function"
+        ) {
+          return Promise.resolve(result).finally(() => {
+            activeBgCalls -= 1;
+          }) as T;
+        }
+        activeBgCalls -= 1;
+        return result;
+      } catch (error) {
+        activeBgCalls -= 1;
+        throw error;
+      }
+    };
+
+    const index = createSkillQmdIndex({
+      dataRoot: root,
+      config: () => qmdConfig,
+      runInBackgroundContext,
+      createStore: async () =>
+        createStoreDouble({
+          embed: vi.fn(async () => {
+            embedCalls += 1;
+            await new Promise<void>((resolve) => embedResolvers.push(resolve));
+            return { errors: 0 };
+          }),
+        }),
+    });
+
+    try {
+      for (const [i, agentId] of agents.entries()) {
+        scheduleSkills(index, agentId, [shared, uniqueSkills[i]!]);
+      }
+      await waitFor(
+        () => embedResolvers.length === agents.length,
+        "initial 5 embeds did not start",
+      );
+      // Let scheduling microtasks settle before sampling repeated ticks.
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      const baselineActive = activeBgCalls;
+      expect(baselineActive).toBeLessThanOrEqual(agents.length);
+
+      // Simulate 5 consecutive 5-minute periodic refreshes while embed() is in flight.
+      for (let tick = 0; tick < 5; tick += 1) {
+        for (const [i, agentId] of agents.entries()) {
+          scheduleSkills(index, agentId, [shared, uniqueSkills[i]!]);
+        }
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        expect(activeBgCalls).toBeLessThanOrEqual(agents.length);
+      }
+
+      // Releasing the in-flight embeds must settle without looping a second pass.
+      for (const resolve of embedResolvers.splice(0)) resolve();
+      await waitFor(
+        () =>
+          activeBgCalls === 0 &&
+          agents.every((id) => index.getStatus(id) === "ready"),
+        "index did not settle cleanly",
+      );
+      expect(embedCalls).toBe(agents.length);
+      expect(peakBgCalls).toBeLessThanOrEqual(agents.length * 2);
+    } finally {
+      await index.close();
+    }
+  });
+
+  it("hands off incomplete embed failures to retryTimer instead of chaining inside startRefresh", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "skill-harness-handoff-"));
+    roots.push(root);
+    const skill = await createSkillFixture({
+      name: "retry-skill",
+      description: "Retry skill",
+      body: "Retry body",
+    });
+
+    let activeBgCalls = 0;
+    const runInBackgroundContext = <T>(run: () => T): T => {
+      activeBgCalls += 1;
+      try {
+        const result = run();
+        if (
+          result &&
+          typeof (result as PromiseLike<unknown>).then === "function"
+        ) {
+          return Promise.resolve(result).finally(() => {
+            activeBgCalls -= 1;
+          }) as T;
+        }
+        activeBgCalls -= 1;
+        return result;
+      } catch (error) {
+        activeBgCalls -= 1;
+        throw error;
+      }
+    };
+
+    const scheduledTimers: Array<{ callback: () => void; delayMs: number }> =
+      [];
+    let releaseFirstEmbed: (() => void) | undefined;
+    let embedAttempt = 0;
+    const index = createSkillQmdIndex({
+      dataRoot: root,
+      config: () => qmdConfig,
+      runInBackgroundContext,
+      nowMs: () => nowMs,
+      setTimer: (callback, delayMs) => {
+        const handle = { callback, delayMs };
+        scheduledTimers.push(handle);
+        return handle;
+      },
+      clearTimer: (timer) => {
+        const idx = scheduledTimers.indexOf(
+          timer as { callback: () => void; delayMs: number },
+        );
+        if (idx >= 0) scheduledTimers.splice(idx, 1);
+      },
+      createStore: async () =>
+        createStoreDouble({
+          embed: vi.fn(async () => {
+            embedAttempt += 1;
+            if (embedAttempt === 1) {
+              await new Promise<void>((resolve) => {
+                releaseFirstEmbed = resolve;
+              });
+              return { errors: 1 };
+            }
+            return { errors: 0 };
+          }),
+          getStatus: vi.fn(async () => ({
+            needsEmbedding: embedAttempt === 1 ? 1 : 0,
+            totalDocuments: 1,
+          })),
+        }),
+    });
+
+    try {
+      scheduleSkills(index, "main", [skill]);
+      await waitFor(
+        () => releaseFirstEmbed !== undefined,
+        "first embed did not start",
+      );
+      // Even when a periodic tick arrives mid-embed, failure must hand off to retryTimer.
+      scheduleSkills(index, "main", [skill]);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      releaseFirstEmbed!();
+
+      await waitFor(
+        () => activeBgCalls === 0 && scheduledTimers.length === 1,
+        "incomplete embed did not release background call and arm retryTimer",
+      );
+      expect(embedAttempt).toBe(1);
+      expect(scheduledTimers[0]!.delayMs).toBe(5_000);
+
+      // Advancing time and firing retryTimer completes the second attempt.
+      nowMs += 5_000;
+      const retry = scheduledTimers.shift()!;
+      retry.callback();
+      await waitFor(
+        () => embedAttempt === 2 && activeBgCalls === 0,
+        "retry attempt did not finish",
+      );
+      expect(scheduledTimers).toHaveLength(0);
+    } finally {
+      await index.close();
+    }
+  });
 });
