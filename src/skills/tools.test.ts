@@ -678,15 +678,17 @@ describe("registerSkillTools", () => {
     const workspaceDir = path.join(tmp, "workspace");
     const api = createApi(path.join(tmp, "state"), workspaceDir);
     writeSkill(workspaceDir);
+    writeSkill(workspaceDir, "editor", {}, "Edit drafts.");
     const today = new Date().toISOString();
     writeStats(path.join(tmp, "state"), {
       writer: {
         usageTurns: 3,
         intentMatchedTurns: 5,
         adoptedTurns: 2,
-        adoptionRate: 0.4,
         lastUsedAt: today,
         last7DaysUsage: 1,
+        // Legacy v7 persisted fields kept to verify read compatibility.
+        adoptionRate: 0.4,
         lifecycle: "active",
         needsReview: true,
       },
@@ -699,11 +701,16 @@ describe("registerSkillTools", () => {
 
     await expect(runTool(tools.get("skill_list"), {})).resolves.toMatchObject({
       success: true,
-      count: 1,
+      count: 2,
       skills: [
         {
           name: "writer",
           description: "Write well.",
+          source: "workspace",
+        },
+        {
+          name: "editor",
+          description: "Edit drafts.",
           source: "workspace",
         },
       ],
@@ -712,11 +719,10 @@ describe("registerSkillTools", () => {
     expect(listWithoutStats.skills[0]).not.toHaveProperty("usage_stats");
     expect(listWithoutStats.skills[0]).not.toHaveProperty("related_skills");
 
-    await expect(
-      runTool(tools.get("skill_list"), {
-        show_stats: true,
-      }),
-    ).resolves.toMatchObject({
+    const listWithStats = await runTool(tools.get("skill_list"), {
+      show_stats: true,
+    });
+    expect(listWithStats).toMatchObject({
       success: true,
       skills: [
         {
@@ -728,15 +734,29 @@ describe("registerSkillTools", () => {
             adoption_rate: 0.4,
             last_used_at: today,
             last_7_days_usage: 1,
-            lifecycle: "active",
-            needs_review: true,
+          },
+        },
+        {
+          name: "editor",
+          usage_stats: {
+            usage_turns: 0,
+            intent_matched_turns: 0,
+            adopted_turns: 0,
+            adoption_rate: 0,
+            last_7_days_usage: 0,
           },
         },
       ],
     });
-    await expect(
-      runTool(tools.get("skill_view"), { name: "writer" }),
-    ).resolves.toMatchObject({
+    for (const skill of listWithStats.skills) {
+      expect(skill.usage_stats).not.toHaveProperty("lifecycle");
+      expect(skill.usage_stats).not.toHaveProperty("needs_review");
+    }
+
+    const viewedWriter = await runTool(tools.get("skill_view"), {
+      name: "writer",
+    });
+    expect(viewedWriter).toMatchObject({
       success: true,
       name: "writer",
       content: expect.stringContaining("# Writer"),
@@ -745,7 +765,22 @@ describe("registerSkillTools", () => {
         intent_matched_turns: 5,
         adopted_turns: 2,
         adoption_rate: 0.4,
+        last_used_at: today,
+        last_7_days_usage: 1,
       },
+    });
+    expect(viewedWriter.usage_stats).not.toHaveProperty("lifecycle");
+    expect(viewedWriter.usage_stats).not.toHaveProperty("needs_review");
+
+    const viewedEditor = await runTool(tools.get("skill_view"), {
+      name: "editor",
+    });
+    expect(viewedEditor.usage_stats).toEqual({
+      usage_turns: 0,
+      intent_matched_turns: 0,
+      adopted_turns: 0,
+      adoption_rate: 0,
+      last_7_days_usage: 0,
     });
   });
 
@@ -1471,8 +1506,9 @@ describe("registerSkillTools", () => {
           usageTurns: 5,
           intentMatchedTurns: 4,
           adoptedTurns: 3,
-          adoptionRate: 0.75,
           last7DaysUsage: 2,
+          // Legacy v7 persisted fields kept to verify read compatibility.
+          adoptionRate: 0.75,
           lifecycle: "active",
           needsReview: false,
         },
@@ -1574,12 +1610,20 @@ describe("registerSkillTools", () => {
       // 6. Visible hit with show_stats: true -> exactly 1 stats read (not 2)
       readFileSyncSpy.mockClear();
       statAsyncSpy.mockClear();
-      expect(
-        await runTool(search, { query: "react", show_stats: true }),
-      ).toMatchObject({
+      const searchWithStats = await runTool(search, {
+        query: "react",
+        show_stats: true,
+      });
+      expect(searchWithStats).toMatchObject({
         success: true,
         skills: [{ name: "react", usage_stats: { usage_turns: 5 } }],
       });
+      expect(searchWithStats.skills[0].usage_stats).not.toHaveProperty(
+        "lifecycle",
+      );
+      expect(searchWithStats.skills[0].usage_stats).not.toHaveProperty(
+        "needs_review",
+      );
       expect(countStatsReads()).toBe(1);
       expect(countGraphStats()).toBe(1);
     } finally {

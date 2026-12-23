@@ -28,8 +28,6 @@ export interface SkillUsageStats {
   adoption_rate: number;
   last_used_at?: string;
   last_7_days_usage: number;
-  lifecycle: "active" | "stale" | "archive" | "never-used";
-  needs_review: boolean;
 }
 
 export type RelatedSkillDirection = "current-to-related" | "related-to-current";

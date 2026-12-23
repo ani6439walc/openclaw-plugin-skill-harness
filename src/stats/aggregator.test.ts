@@ -44,20 +44,21 @@ describe("skill usage statistics", () => {
     expect(outcomes.filter(Boolean)).toHaveLength(2);
     const stats = loadStats(file, now)!;
     expect(Object.keys(stats.processedEvents)).toHaveLength(2);
-    expect(readUsageFromStats(stats, now)).toMatchObject({
+    expect(readUsageFromStats(stats, now)).toEqual({
       compose: {
         usage_turns: 2,
         intent_matched_turns: 2,
         adopted_turns: 2,
+        adoption_rate: 1,
+        last_used_at: today,
         last_7_days_usage: 2,
-        lifecycle: "active",
       },
       unused: {
         usage_turns: 0,
         intent_matched_turns: 2,
         adopted_turns: 0,
+        adoption_rate: 0,
         last_7_days_usage: 0,
-        lifecycle: "never-used",
       },
     });
     expect(fs.statSync(file).mode & 0o777).toBe(0o600);
@@ -77,6 +78,10 @@ describe("skill usage statistics", () => {
             intentMatchedTurns: 10,
             adoptedTurns: 4,
             lastUsedAt: today,
+            // Legacy v7 persisted fields kept to verify read compatibility.
+            adoptionRate: 0.4,
+            lifecycle: "active",
+            needsReview: true,
           },
         },
         daily: {
@@ -88,22 +93,25 @@ describe("skill usage statistics", () => {
         processedEvents: { retained: today, expired: old },
       }),
     );
-    expect(
-      readUsageFromStats(loadStats(file, now)!, now).compose,
-    ).toMatchObject({
+    expect(readUsageFromStats(loadStats(file, now)!, now).compose).toEqual({
       usage_turns: 5,
+      intent_matched_turns: 10,
+      adopted_turns: 4,
+      adoption_rate: 0.4,
+      last_used_at: today,
       last_7_days_usage: 3,
-      needs_review: true,
     });
     expect(await aggregator.record("session", turn, now)).toBe(true);
     const migrated = loadStats(file, now)!;
     expect(migrated.schemaVersion).toBe(8);
     expect(migrated.processedEvents).toHaveProperty("retained", today);
     expect(migrated.processedEvents).not.toHaveProperty("expired");
-    expect(readUsageFromStats(migrated, now).compose).toMatchObject({
+    expect(readUsageFromStats(migrated, now).compose).toEqual({
       usage_turns: 6,
       intent_matched_turns: 11,
       adopted_turns: 5,
+      adoption_rate: 5 / 11,
+      last_used_at: today,
       last_7_days_usage: 4,
     });
     expect(JSON.parse(fs.readFileSync(file, "utf8"))).not.toHaveProperty(
@@ -132,16 +140,14 @@ describe("skill usage statistics", () => {
     expect(
       readUsageFromStats(persisted, now + 7 * day).compose.last_7_days_usage,
     ).toBe(0);
-    expect(
-      readUsageFromStats(persisted, now + 30 * day).compose.lifecycle,
-    ).toBe("stale");
-    expect(readUsageFromStats(persisted, now + 90 * day).compose).toMatchObject(
-      {
-        usage_turns: 1,
-        lifecycle: "archive",
-        intent_matched_turns: 0,
-      },
-    );
+    expect(readUsageFromStats(persisted, now + 90 * day).compose).toEqual({
+      usage_turns: 1,
+      intent_matched_turns: 0,
+      adopted_turns: 0,
+      adoption_rate: 0,
+      last_used_at: today,
+      last_7_days_usage: 0,
+    });
   });
 
   it("refreshes cached tool statistics after atomic replacement", async () => {
