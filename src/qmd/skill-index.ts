@@ -555,8 +555,11 @@ type SharedIndexState = {
   seedFingerprints: Set<string>;
   rejectedCatalog?: true;
   revision: number;
+  /** Set when an unchanged-metadata schedule arrives mid-refresh so one freshness recheck runs after a successful pass. */
+  recheckAfterRefresh: boolean;
   refreshSignature?: string;
   refreshedConnection?: string;
+  pendingLexicalConnection?: string;
   publishedConnection?: string;
   usable: boolean;
 };
@@ -652,6 +655,7 @@ export function createSkillQmdIndex(params: {
       publishedSkills: new Map(),
       seedFingerprints: new Set(),
       revision: 0,
+      recheckAfterRefresh: false,
       usable: false,
       activeOperations: 0,
     };
@@ -1454,7 +1458,8 @@ export function createSkillQmdIndex(params: {
     const releases: Array<() => void> = [];
     for (const fp of ordered.slice(0, MAX_SEED_SOURCES)) {
       if (admissionStopped) break;
-      const release = await gc.acquire(fp, false);
+      // Temporary donor pin: blocks GC deletion while reading without clearing orphanSince.
+      const release = await gc.acquire(fp, false, { markReferenced: false });
       if (!release) continue;
       releases.push(release);
       paths.push(path.join(indexesRoot, fp, "skill-search.sqlite"));
@@ -1561,11 +1566,15 @@ export function createSkillQmdIndex(params: {
             return true;
           }
           if (admissionStopped) return true;
+          const samePendingConnection = state.pendingLexicalConnection
+            ? state.pendingLexicalConnection === publicSignature
+            : metadata?.connection === publicSignature;
           const embedOnlyResume =
             !params.createStore &&
             state.usable &&
-            sameConnection &&
-            metadata?.lexicalReady === true &&
+            samePendingConnection &&
+            metadata?.ready === false &&
+            metadata.lexicalReady === true &&
             metadata.signature === signature &&
             !state.forceEmbeddingRebuild &&
             !nativeVectorMigrationNeeded(state);
@@ -1614,6 +1623,7 @@ export function createSkillQmdIndex(params: {
               } else {
                 const seedSources =
                   !state.forceEmbeddingRebuild &&
+                  !metadata?.ready &&
                   settings.models.embed_api_url &&
                   settings.models.embed_api_model
                     ? await acquireSeedSources(
@@ -1652,6 +1662,7 @@ export function createSkillQmdIndex(params: {
                   );
                 } catch (error) {
                   state.usable = false;
+                  state.pendingLexicalConnection = undefined;
                   throw error;
                 } finally {
                   seedSources.releaseAll();
@@ -1684,6 +1695,7 @@ export function createSkillQmdIndex(params: {
                 lexicalGeneration,
                 agents: persistedAgents,
               });
+              state.pendingLexicalConnection = publicSignature;
             }
             state.usable = true;
             await bindAgents(state, snapshotAgents);
@@ -1737,6 +1749,7 @@ export function createSkillQmdIndex(params: {
               state.refreshSignature = signature;
               state.publishedConnection = publicSignature;
               state.refreshedConnection = connection;
+              state.pendingLexicalConnection = undefined;
               state.seedFingerprints.clear();
               resetRetryState(state);
             }
@@ -1797,6 +1810,7 @@ export function createSkillQmdIndex(params: {
       let revision: number;
       do {
         revision = state.revision;
+        state.recheckAfterRefresh = false;
         try {
           if (await reuseSnapshot(state)) continue;
         } catch {
@@ -1807,7 +1821,7 @@ export function createSkillQmdIndex(params: {
       } while (
         !admissionStopped &&
         state.agentIds.size &&
-        revision !== state.revision
+        (revision !== state.revision || state.recheckAfterRefresh)
       );
     });
     state.refreshing = refreshing;
@@ -1872,9 +1886,13 @@ export function createSkillQmdIndex(params: {
         referenceStore(state, agentId);
         state.skillsByAgent.set(agentId, canonicalSkills);
         // Avoid bumping revision for unchanged periodic refreshes while a build
-        // is already in flight, so startRefresh does not loop redundantly.
+        // is already in flight, so startRefresh does not loop redundantly, while
+        // coalescing a single post-success freshness check so in-flight body or
+        // reference edits are never dropped even with periodic polling disabled.
         if (!alreadyMember || !unchangedSkills || !state.refreshing) {
           state.revision++;
+        } else {
+          state.recheckAfterRefresh = true;
         }
         return state;
       });

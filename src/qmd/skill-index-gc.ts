@@ -168,8 +168,10 @@ export function createSkillIndexGc(params: {
   async function acquire(
     fingerprint: string,
     allowCreate: boolean,
+    options?: { markReferenced?: boolean },
   ): Promise<(() => void) | undefined> {
     if (!fingerprintPattern.test(fingerprint)) return;
+    const shouldMarkReferenced = options?.markReferenced ?? true;
     try {
       return await withCatalog(
         async () => {
@@ -187,11 +189,13 @@ export function createSkillIndexGc(params: {
           if (!directory(leaseRoot, true)) return;
           const lease = new FileLock(path.join(leaseRoot, randomUUID()));
           if (!(await lease.acquire({ maxWaitMs: 0 }))) return;
-          try {
-            markReferenced(fingerprint);
-          } catch (error) {
-            lease.release();
-            throw error;
+          if (shouldMarkReferenced) {
+            try {
+              markReferenced(fingerprint);
+            } catch (error) {
+              lease.release();
+              throw error;
+            }
           }
           let released = false;
           return () => {

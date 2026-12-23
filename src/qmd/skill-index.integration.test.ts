@@ -2201,6 +2201,216 @@ describe("incremental vector reuse and reload drain", () => {
     }
   }, 30_000);
 
+  it("resumes embed-only without re-running lexical worker or rotating lexicalGeneration on retry after endpoint rotation", async () => {
+    const root = await mkdtemp(
+      path.join(tmpdir(), "skill-harness-rotate-resume-"),
+    );
+    roots.push(root);
+
+    // 17 skills = 34 docs so batch 1 (32 docs) succeeds and batch 2 (2 docs) can fail.
+    const skills = await Promise.all(
+      Array.from({ length: 17 }, (_, i) =>
+        createSkill({
+          name: `rot-skill-${i}`,
+          description: `Rotate skill ${i}`,
+          body: `Rotate workflow body ${i}.`,
+        }),
+      ),
+    );
+
+    const provider1 = await createEmbeddingFixture();
+
+    // Provider 2 fails batch 2 on first pass, then succeeds on retry.
+    let p2FailAfterFirstBatch = true;
+    let p2BatchesSucceeded = 0;
+    const p2Server = createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (c: Buffer) => chunks.push(c));
+      req.on("end", () => {
+        if (req.method !== "POST" || req.url !== "/v1/embeddings") {
+          res.writeHead(404).end();
+          return;
+        }
+        const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
+          input: string[];
+          model: string;
+          dimensions?: number;
+        };
+        const batch = Array.isArray(parsed.input) ? parsed.input : [];
+        if (p2FailAfterFirstBatch && p2BatchesSucceeded >= 1) {
+          res.writeHead(400, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify({ error: { message: "provider2 partial failure" } }),
+          );
+          return;
+        }
+        p2BatchesSucceeded += 1;
+        const dim = parsed.dimensions ?? 32;
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            object: "list",
+            model: parsed.model,
+            data: batch.map((text, index) => ({
+              object: "embedding",
+              index,
+              embedding: Array.from(
+                { length: dim },
+                (_, offset) => ((text.length + offset + 1) % 97) / 97,
+              ),
+            })),
+            usage: { prompt_tokens: 10, total_tokens: 10 },
+          }),
+        );
+      });
+    });
+    servers.push(p2Server);
+    await new Promise<void>((resolve, reject) => {
+      p2Server.once("error", reject);
+      p2Server.listen(0, "127.0.0.1", () => resolve());
+    });
+    const p2Addr = p2Server.address();
+    if (!p2Addr || typeof p2Addr === "string")
+      throw new Error("missing p2 address");
+    const p2BaseUrl = `http://127.0.0.1:${p2Addr.port}/v1`;
+
+    const scheduledTimers: Array<{ callback: () => void; delayMs: number }> =
+      [];
+    let now = 10_000;
+    let activeBaseUrl = provider1.baseUrl;
+    const getConfig = (): ResolvedQmdConfig => ({
+      timeoutMs: 10_000,
+      embedding: {
+        baseUrl: activeBaseUrl,
+        model: "text-embedding-3-small",
+        apiKey: "rotate-key",
+        dimension: 32,
+      },
+      expansion: {
+        baseUrl: activeBaseUrl,
+        model: "gpt-4o-mini",
+        apiKey: "rotate-key",
+      },
+    });
+
+    const workerSpy = vi.mocked(updateIndexInWorker);
+    workerSpy.mockClear();
+
+    let activeCalls = 0;
+    const runInBackgroundContext = <T>(run: () => T): T => {
+      activeCalls += 1;
+      const res = run();
+      if (res && typeof (res as PromiseLike<unknown>).then === "function") {
+        return Promise.resolve(res).finally(() => {
+          activeCalls -= 1;
+        }) as T;
+      }
+      activeCalls -= 1;
+      return res;
+    };
+
+    const index = createSkillQmdIndex({
+      dataRoot: root,
+      config: getConfig,
+      runInBackgroundContext,
+      nowMs: () => now,
+      setTimer: (callback, delayMs) => {
+        const entry = { callback, delayMs };
+        scheduledTimers.push(entry);
+        return entry;
+      },
+      clearTimer: (timer) => {
+        const i = scheduledTimers.indexOf(
+          timer as { callback: () => void; delayMs: number },
+        );
+        if (i >= 0) scheduledTimers.splice(i, 1);
+      },
+    });
+    const waitUntilLocal = async (
+      predicate: () => boolean | Promise<boolean>,
+      label: string,
+      timeoutMs = 20_000,
+    ) => {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        if (await predicate()) return;
+        await scheduler.wait(25);
+      }
+      throw new Error(`Timed out waiting for ${label}`);
+    };
+
+    try {
+      // Phase 1: Establish ready index on provider 1.
+      index.schedule("main", {
+        skills,
+        sourceRoots: [path.dirname(skills[0]!.location)],
+      });
+      let indexDir = "";
+      await waitUntilLocal(async () => {
+        try {
+          const mapping = JSON.parse(
+            await readFile(
+              path.join(root, "qmd", "skills", "agents", "main.json"),
+              "utf8",
+            ),
+          ) as { fingerprint: string };
+          indexDir = path.join(
+            root,
+            "qmd",
+            "skills",
+            "indexes",
+            mapping.fingerprint,
+          );
+          return (
+            activeCalls === 0 && readSnapshotMetadata(indexDir)?.ready === true
+          );
+        } catch {
+          return false;
+        }
+      }, "phase 1 ready on provider 1");
+      const workerCallsAfterPhase1 = workerSpy.mock.calls.length;
+      expect(workerCallsAfterPhase1).toBe(1);
+
+      // Phase 2: Rotate endpoint to provider 2 (same fingerprint). Pass 1 runs
+      // lexical worker once, publishes lexicalReady=true with generation G2,
+      // then fails partially on embed -> arms retryTimer.
+      activeBaseUrl = p2BaseUrl;
+      index.schedule("main", {
+        skills,
+        sourceRoots: [path.dirname(skills[0]!.location)],
+      });
+      await waitUntilLocal(
+        () => activeCalls === 0 && scheduledTimers.length === 1,
+        "phase 2 partial embed handoff on provider 2",
+      );
+      const workerCallsAfterRotatePass1 = workerSpy.mock.calls.length;
+      expect(workerCallsAfterRotatePass1).toBe(workerCallsAfterPhase1 + 1);
+      const pendingMeta = readSnapshotMetadata(indexDir);
+      expect(pendingMeta?.lexicalReady).toBe(true);
+      expect(pendingMeta?.ready).toBe(false);
+      const generationG2 = pendingMeta?.lexicalGeneration;
+      expect(generationG2).toBeTruthy();
+
+      // Phase 3: Retry on provider 2 must take embedOnlyResume (no extra
+      // updateIndexInWorker call and identical lexicalGeneration G2).
+      p2FailAfterFirstBatch = false;
+      now += scheduledTimers[0]!.delayMs;
+      const retry = scheduledTimers.shift()!;
+      retry.callback();
+      await waitUntilLocal(
+        () =>
+          activeCalls === 0 && readSnapshotMetadata(indexDir)?.ready === true,
+        "phase 3 retry completion on provider 2",
+      );
+      expect(workerSpy.mock.calls.length).toBe(workerCallsAfterRotatePass1);
+      expect(readSnapshotMetadata(indexDir)?.lexicalGeneration).toBe(
+        generationG2,
+      );
+    } finally {
+      await index.close();
+    }
+  }, 30_000);
+
   it("drains cleanly for hot-reload during incremental rebuild and aborts in-flight embed on close", async () => {
     const root = await mkdtemp(path.join(tmpdir(), "skill-harness-drain-"));
     roots.push(root);

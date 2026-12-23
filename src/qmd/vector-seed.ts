@@ -17,6 +17,14 @@ interface EmbeddingIndexStateRow {
   remote: number;
   canonical_material: string;
   status: string;
+  lease_owner: string | null;
+  lease_expires_at: number | null;
+}
+
+interface PendingTargetDoc {
+  collections: Set<string>;
+  /** Effective title of MIN(path) for this hash — matches QMD's embed input title. */
+  title: string;
 }
 
 interface SeedChunk {
@@ -68,7 +76,8 @@ function readEmbeddingStateRow(
   if (!tableExists(db, "embedding_index_state")) return undefined;
   const row = db
     .prepare(
-      `SELECT fingerprint, provider_id, model, dimension, remote, canonical_material, status
+      `SELECT fingerprint, provider_id, model, dimension, remote, canonical_material,
+              status, lease_owner, lease_expires_at
        FROM embedding_index_state
        WHERE singleton = 1`,
     )
@@ -93,6 +102,9 @@ function readEmbeddingStateRow(
     remote: row.remote,
     canonical_material: row.canonical_material,
     status: row.status,
+    lease_owner: typeof row.lease_owner === "string" ? row.lease_owner : null,
+    lease_expires_at:
+      typeof row.lease_expires_at === "number" ? row.lease_expires_at : null,
   };
 }
 
@@ -161,32 +173,44 @@ function ensureTargetEmbeddingStateSchema(db: DatabaseSync): void {
 function collectPendingTargetDocs(
   targetDb: DatabaseSync,
   existingState: EmbeddingIndexStateRow | undefined,
-): Map<string, Set<string>> {
-  const activeCollectionsByHash = new Map<string, Set<string>>();
+): Map<string, PendingTargetDoc> {
+  const pendingByHash = new Map<string, PendingTargetDoc>();
+  // Order by path ASC so the first row seen per hash is MIN(path), whose
+  // extractTitle(body, path) QMD uses as the embedding title in store.embed().
   const activeRows = targetDb
     .prepare(
-      `SELECT DISTINCT hash, collection
+      `SELECT hash, collection, path, title
        FROM documents
-       WHERE active = 1`,
+       WHERE active = 1
+       ORDER BY hash ASC, path ASC`,
     )
-    .all() as Array<{ hash?: unknown; collection?: unknown }>;
+    .all() as Array<{
+    hash?: unknown;
+    collection?: unknown;
+    path?: unknown;
+    title?: unknown;
+  }>;
   for (const row of activeRows) {
-    if (typeof row.hash !== "string" || typeof row.collection !== "string") {
+    if (
+      typeof row.hash !== "string" ||
+      typeof row.collection !== "string" ||
+      typeof row.title !== "string"
+    ) {
       continue;
     }
-    let collections = activeCollectionsByHash.get(row.hash);
-    if (!collections) {
-      collections = new Set<string>();
-      activeCollectionsByHash.set(row.hash, collections);
+    let entry = pendingByHash.get(row.hash);
+    if (!entry) {
+      entry = { collections: new Set<string>(), title: row.title };
+      pendingByHash.set(row.hash, entry);
     }
-    collections.add(row.collection);
+    entry.collections.add(row.collection);
   }
   if (
     !existingState ||
     !tableExists(targetDb, "content_vectors") ||
     !tableExists(targetDb, VEC_ROWS_TABLE)
   ) {
-    return activeCollectionsByHash;
+    return pendingByHash;
   }
   // Exclude hashes that already have complete content_vectors + partition rows.
   const completeRows = targetDb
@@ -210,18 +234,20 @@ function collectPendingTargetDocs(
   }>;
   for (const row of completeRows) {
     if (typeof row.hash === "string") {
-      activeCollectionsByHash.delete(row.hash);
+      pendingByHash.delete(row.hash);
     }
   }
-  return activeCollectionsByHash;
+  return pendingByHash;
 }
 
 /**
  * Copies already-embedded vectors from compatible read-only source QMD stores
- * into `targetStore` for documents that are active in `targetStore`'s own
- * catalog. Leaves `embedding_index_state.status` at `'building'` so QMD's
- * `store.embed()` embeds only newly added or modified documents and owns final
- * promotion to `'ready'`.
+ * into a fresh or `building` `targetStore` strictly for active target documents
+ * whose effective embedding input (content hash + extracted title) and provider
+ * identity match. Reads each donor within a single read-only SQLite snapshot so
+ * concurrent donor writes cannot mix metadata and vector bytes, and leaves
+ * `embedding_index_state.status` at `'building'` until QMD's `store.embed()`
+ * completes owner verification and promotes the index to `'ready'`.
  */
 export async function seedVectorsFromSources(
   targetStore: QMDStore,
@@ -257,10 +283,23 @@ export async function seedVectorsFromSources(
   const targetDb = targetStore.internal.db;
   const targetDbResolved = path.resolve(targetStore.dbPath);
 
-  // If target already has a vector table or state, it must match our expected identity.
+  // Never seed into an already-ready target (preserves building -> owner-verified
+  // ready handoff) or into a target with an active build lease or mismatched identity.
   let targetState = readEmbeddingStateRow(targetDb);
-  if (targetState && !matchesProviderIdentity(targetState, expected)) {
-    return { seededDocs: 0, seededChunks: 0 };
+  if (targetState) {
+    if (targetState.status !== "building") {
+      return { seededDocs: 0, seededChunks: 0 };
+    }
+    if (
+      targetState.lease_owner &&
+      targetState.lease_expires_at !== null &&
+      targetState.lease_expires_at > Date.now()
+    ) {
+      return { seededDocs: 0, seededChunks: 0 };
+    }
+    if (!matchesProviderIdentity(targetState, expected)) {
+      return { seededDocs: 0, seededChunks: 0 };
+    }
   }
   if (tableExists(targetDb, LEGACY_VEC_TABLE)) {
     return { seededDocs: 0, seededChunks: 0 };
@@ -318,7 +357,12 @@ export async function seedVectorsFromSources(
           sourceState.canonical_material,
           Date.now(),
         );
-      targetState = { ...sourceState, status: "building" };
+      targetState = {
+        ...sourceState,
+        status: "building",
+        lease_owner: null,
+        lease_expires_at: null,
+      };
     }
     targetInitialized = true;
   };
@@ -349,8 +393,8 @@ export async function seedVectorsFromSources(
     targetDb
       .transaction(() => {
         for (const item of batch) {
-          const collections = pendingByHash.get(item.hash);
-          if (!collections || collections.size === 0) continue;
+          const targetDoc = pendingByHash.get(item.hash);
+          if (!targetDoc || targetDoc.collections.size === 0) continue;
           for (const chunk of item.chunks) {
             insertCv.run(
               item.hash,
@@ -361,7 +405,7 @@ export async function seedVectorsFromSources(
               chunk.totalChunks,
               chunk.embeddedAt,
             );
-            for (const collection of collections) {
+            for (const collection of targetDoc.collections) {
               const collectionId = allocateTargetCollectionId(collection);
               const existing = findExistingRow.get(
                 item.hash,
@@ -403,107 +447,145 @@ export async function seedVectorsFromSources(
     try {
       sourceStore = await createStore({ dbPath: sourcePath, readOnly: true });
       const sourceDb = sourceStore.internal.db;
-      const sourceState = readEmbeddingStateRow(sourceDb);
-      if (!sourceState || !matchesProviderIdentity(sourceState, expected)) {
-        continue;
-      }
-      if (
-        targetState &&
-        (sourceState.fingerprint !== targetState.fingerprint ||
-          sourceState.canonical_material !== targetState.canonical_material)
-      ) {
-        continue;
-      }
-      if (readPartitionedVecDimension(sourceDb) !== dimension) {
-        continue;
-      }
-      if (
-        !tableExists(sourceDb, "content_vectors") ||
-        !tableExists(sourceDb, VEC_ROWS_TABLE)
-      ) {
-        continue;
-      }
-      // Verify sqlite-vec can read the partitioned table before querying.
-      sourceDb.prepare(`SELECT 1 FROM ${VEC_TABLE} LIMIT 0`).get();
-
-      const selectCv = sourceDb.prepare(
-        `SELECT hash, seq, pos, model, embed_fingerprint, total_chunks, embedded_at
-         FROM content_vectors
-         WHERE hash = ? AND model = ? AND embed_fingerprint = ?
-         ORDER BY seq ASC`,
-      );
-      const selectRowId = sourceDb.prepare(
-        `SELECT id FROM ${VEC_ROWS_TABLE} WHERE hash = ? AND seq = ? LIMIT 1`,
-      );
-      const selectVec = sourceDb.prepare(
-        `SELECT embedding FROM ${VEC_TABLE} WHERE rowid = ?`,
-      );
-
-      let batch: Array<{ hash: string; chunks: SeedChunk[] }> = [];
-      for (const hash of [...pendingByHash.keys()]) {
-        const rows = selectCv.all(
-          hash,
-          sourceState.model,
-          sourceState.fingerprint,
-        ) as Array<Record<string, unknown>>;
-        if (rows.length === 0) continue;
-        const expectedTotal = rows[0]?.total_chunks;
+      // Hold one read-only SQLite transaction across all donor reads so
+      // embedding identity, document titles, chunk metadata, row IDs, and
+      // vector blobs come from a single consistent point-in-time snapshot.
+      sourceDb.exec("BEGIN DEFERRED");
+      try {
+        const sourceState = readEmbeddingStateRow(sourceDb);
+        if (!sourceState || !matchesProviderIdentity(sourceState, expected)) {
+          continue;
+        }
         if (
-          typeof expectedTotal !== "number" ||
-          !Number.isInteger(expectedTotal) ||
-          expectedTotal < 1 ||
-          rows.length !== expectedTotal
+          targetState &&
+          (sourceState.fingerprint !== targetState.fingerprint ||
+            sourceState.canonical_material !== targetState.canonical_material)
         ) {
           continue;
         }
-        const chunks: SeedChunk[] = [];
-        let complete = true;
-        for (let seq = 0; seq < expectedTotal; seq += 1) {
-          const row = rows[seq];
-          if (
-            !row ||
-            row.seq !== seq ||
-            row.total_chunks !== expectedTotal ||
-            typeof row.pos !== "number" ||
-            typeof row.embedded_at !== "string"
-          ) {
-            complete = false;
-            break;
-          }
-          const idRow = selectRowId.get(hash, seq) as
-            { id?: unknown } | undefined;
-          if (typeof idRow?.id !== "number") {
-            complete = false;
-            break;
-          }
-          const vecRow = selectVec.get(BigInt(idRow.id)) as
-            { embedding?: unknown } | undefined;
-          const embedding = vecRow?.embedding;
-          if (
-            !(embedding instanceof Uint8Array) ||
-            embedding.byteLength !== expectedBytes
-          ) {
-            complete = false;
-            break;
-          }
-          chunks.push({
-            seq,
-            pos: row.pos,
-            totalChunks: expectedTotal,
-            embeddedAt: row.embedded_at,
-            // Copy into an owned Uint8Array before closing/reusing SQLite buffers.
-            embedding: new Uint8Array(embedding),
-          });
+        if (readPartitionedVecDimension(sourceDb) !== dimension) {
+          continue;
         }
-        if (!complete) continue;
-        batch.push({ hash, chunks });
-        if (batch.length >= SEED_BATCH_DOCS) {
+        if (
+          !tableExists(sourceDb, "documents") ||
+          !tableExists(sourceDb, "content_vectors") ||
+          !tableExists(sourceDb, VEC_ROWS_TABLE)
+        ) {
+          continue;
+        }
+        // Verify sqlite-vec can read the partitioned table before querying.
+        sourceDb.prepare(`SELECT 1 FROM ${VEC_TABLE} LIMIT 0`).get();
+
+        // Check every document row (active or inactive) for a hash in donor so
+        // reuse only occurs when the donor's extracted title provably equals
+        // the target's effective embedding title (protecting headingless files
+        // whose embedding input prefixes the filename).
+        const selectDonorTitles = sourceDb.prepare(
+          `SELECT title, active FROM documents WHERE hash = ?`,
+        );
+        const selectCv = sourceDb.prepare(
+          `SELECT hash, seq, pos, model, embed_fingerprint, total_chunks, embedded_at
+           FROM content_vectors
+           WHERE hash = ? AND model = ? AND embed_fingerprint = ?
+           ORDER BY seq ASC`,
+        );
+        const selectRowId = sourceDb.prepare(
+          `SELECT id FROM ${VEC_ROWS_TABLE} WHERE hash = ? AND seq = ? LIMIT 1`,
+        );
+        const selectVec = sourceDb.prepare(
+          `SELECT embedding FROM ${VEC_TABLE} WHERE rowid = ?`,
+        );
+
+        let batch: Array<{ hash: string; chunks: SeedChunk[] }> = [];
+        for (const [hash, targetDoc] of [...pendingByHash.entries()]) {
+          const donorDocRows = selectDonorTitles.all(hash) as Array<{
+            title?: unknown;
+            active?: unknown;
+          }>;
+          if (donorDocRows.length === 0) continue;
+          let hasActiveMatch = false;
+          let titleConsistent = true;
+          for (const donorDoc of donorDocRows) {
+            if (donorDoc.title !== targetDoc.title) {
+              titleConsistent = false;
+              break;
+            }
+            if (donorDoc.active === 1) hasActiveMatch = true;
+          }
+          if (!hasActiveMatch || !titleConsistent) continue;
+
+          const rows = selectCv.all(
+            hash,
+            sourceState.model,
+            sourceState.fingerprint,
+          ) as Array<Record<string, unknown>>;
+          if (rows.length === 0) continue;
+          const expectedTotal = rows[0]?.total_chunks;
+          if (
+            typeof expectedTotal !== "number" ||
+            !Number.isInteger(expectedTotal) ||
+            expectedTotal < 1 ||
+            rows.length !== expectedTotal
+          ) {
+            continue;
+          }
+          const chunks: SeedChunk[] = [];
+          let complete = true;
+          for (let seq = 0; seq < expectedTotal; seq += 1) {
+            const row = rows[seq];
+            if (
+              !row ||
+              row.seq !== seq ||
+              row.total_chunks !== expectedTotal ||
+              typeof row.pos !== "number" ||
+              typeof row.embedded_at !== "string"
+            ) {
+              complete = false;
+              break;
+            }
+            const idRow = selectRowId.get(hash, seq) as
+              { id?: unknown } | undefined;
+            if (typeof idRow?.id !== "number") {
+              complete = false;
+              break;
+            }
+            const vecRow = selectVec.get(BigInt(idRow.id)) as
+              { embedding?: unknown } | undefined;
+            const embedding = vecRow?.embedding;
+            if (
+              !(embedding instanceof Uint8Array) ||
+              embedding.byteLength !== expectedBytes
+            ) {
+              complete = false;
+              break;
+            }
+            chunks.push({
+              seq,
+              pos: row.pos,
+              totalChunks: expectedTotal,
+              embeddedAt: row.embedded_at,
+              // Copy into an owned Uint8Array before closing/reusing SQLite buffers.
+              embedding: new Uint8Array(embedding),
+            });
+          }
+          if (!complete) continue;
+          batch.push({ hash, chunks });
+          if (batch.length >= SEED_BATCH_DOCS) {
+            writeBatch(sourceState, batch);
+            batch = [];
+          }
+        }
+        if (batch.length > 0) {
           writeBatch(sourceState, batch);
-          batch = [];
         }
-      }
-      if (batch.length > 0) {
-        writeBatch(sourceState, batch);
+      } finally {
+        if (sourceDb.inTransaction) {
+          try {
+            sourceDb.exec("ROLLBACK");
+          } catch {
+            // Ignore rollback errors on read-only snapshot close.
+          }
+        }
       }
     } catch {
       // Corrupt, locked, missing, or incompatible source DBs fall back safely.

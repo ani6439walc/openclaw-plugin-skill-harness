@@ -2833,4 +2833,110 @@ describe("qmd skill connection lifecycle", () => {
       await index.close();
     }
   });
+
+  it("coalesces an in-flight body edit scheduled during refresh and rebuilds once after the active pass succeeds", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "skill-harness-recheck-"));
+    roots.push(root);
+    const skill = await createSkillFixture({
+      name: "editable-skill",
+      description: "Editable skill",
+      body: "Original body content",
+    });
+
+    let releaseFirstEmbed: (() => void) | undefined;
+    let embedCalls = 0;
+    let activeBgCalls = 0;
+    let peakBgCalls = 0;
+    const runInBackgroundContext = <T>(run: () => T): T => {
+      activeBgCalls += 1;
+      if (activeBgCalls > peakBgCalls) peakBgCalls = activeBgCalls;
+      const done = () => {
+        activeBgCalls -= 1;
+      };
+      const result = run();
+      if (
+        result &&
+        typeof (result as PromiseLike<unknown>).then === "function"
+      ) {
+        return Promise.resolve(result).finally(done) as T;
+      }
+      done();
+      return result;
+    };
+
+    const index = createSkillQmdIndex({
+      dataRoot: root,
+      config: () => ({
+        ...qmdConfig,
+        indexRefreshIntervalSeconds: 0,
+      }),
+      runInBackgroundContext,
+      createStore: async () =>
+        createStoreDouble({
+          embed: vi.fn(async () => {
+            embedCalls += 1;
+            if (embedCalls === 1) {
+              await new Promise<void>((resolve) => {
+                releaseFirstEmbed = resolve;
+              });
+            }
+            return { errors: 0 };
+          }),
+        }),
+    });
+
+    try {
+      scheduleSkills(index, "main", [skill]);
+      await waitFor(
+        () => releaseFirstEmbed !== undefined,
+        "first embed did not start",
+      );
+
+      // Edit SKILL.md body (same name/description/location) and re-schedule while
+      // the first embed is in flight (with periodic polling disabled).
+      await writeFile(
+        skill.location,
+        `---\nname: ${skill.name}\ndescription: ${skill.description}\n---\n\nEdited body content while refreshing\n`,
+        "utf8",
+      );
+      scheduleSkills(index, "main", [skill]);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(activeBgCalls).toBeLessThanOrEqual(1);
+      scheduleSkills(index, "main", [skill]);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      // Active background calls must still stay bounded (no ref stacking).
+      expect(activeBgCalls).toBeLessThanOrEqual(1);
+
+      releaseFirstEmbed!();
+      await waitFor(
+        () => embedCalls === 2 && activeBgCalls === 0,
+        "coalesced post-success freshness recheck did not rebuild edited body",
+      );
+
+      const agentMap = JSON.parse(
+        await readFile(
+          path.join(root, "qmd", "skills", "agents", "main.json"),
+          "utf8",
+        ),
+      ) as { fingerprint: string };
+      const publishedBody = await readFile(
+        path.join(
+          root,
+          "qmd",
+          "skills",
+          "indexes",
+          agentMap.fingerprint,
+          "docs",
+          "body",
+          "editable-skill",
+          "SKILL.md",
+        ),
+        "utf8",
+      );
+      expect(publishedBody).toContain("Edited body content while refreshing");
+      expect(peakBgCalls).toBeLessThanOrEqual(2);
+    } finally {
+      await index.close();
+    }
+  });
 });

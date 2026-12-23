@@ -295,4 +295,231 @@ describe("seedVectorsFromSources", () => {
       await targetStore.close();
     }
   });
+
+  it("declines reuse when identical headingless content has a different filename title or ambiguous donor titles", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "skill-harness-vec-title-"));
+    roots.push(root);
+    const server = await createMockEmbeddingServer();
+    const sharedHeadinglessBody = "Checklist without any markdown heading.\n";
+
+    const models = {
+      embed_api_url: server.baseUrl,
+      embed_api_model: "text-embedding-3-small",
+      embed_api_key: "title-key-1",
+      embed_dimension: 32,
+      generate_api_url: server.baseUrl,
+      generate_api_model: "gpt-4o-mini",
+      generate_api_key: "title-key-1",
+    };
+
+    const writeRefCollections = async (
+      docsRoot: string,
+      refs: Record<string, string>,
+    ) => {
+      for (const [rel, content] of Object.entries(refs)) {
+        const full = path.join(docsRoot, "references", rel);
+        await mkdir(path.dirname(full), { recursive: true });
+        await writeFile(full, content, "utf8");
+      }
+      return {
+        "skill-references": {
+          path: path.join(docsRoot, "references"),
+          pattern: "**/*",
+        },
+      };
+    };
+
+    // Donor 1: headingless file named alpha.md (QMD title = "alpha")
+    const donor1Docs = await writeRefCollections(path.join(root, "d1"), {
+      "s1/alpha.md": sharedHeadinglessBody,
+    });
+    const donor1Path = path.join(root, "donor1.sqlite");
+    const donor1 = await createStore({
+      dbPath: donor1Path,
+      config: { collections: donor1Docs, models },
+    });
+    try {
+      await donor1.update();
+      expect((await donor1.embed()).errors).toBe(0);
+    } finally {
+      await donor1.close();
+    }
+
+    // Donor 2: two files with the SAME content hash and different titles
+    // ("alpha" and "beta") -> ambiguous title provenance, must be declined.
+    const donor2Docs = await writeRefCollections(path.join(root, "d2"), {
+      "s1/alpha.md": sharedHeadinglessBody,
+      "s1/beta.md": sharedHeadinglessBody,
+    });
+    const donor2Path = path.join(root, "donor2.sqlite");
+    const donor2 = await createStore({
+      dbPath: donor2Path,
+      config: {
+        collections: donor2Docs,
+        models: { ...models, embed_api_key: "title-key-2" },
+      },
+    });
+    try {
+      await donor2.update();
+      expect((await donor2.embed()).errors).toBe(0);
+    } finally {
+      await donor2.close();
+    }
+    server.reset();
+
+    // Target: same headingless content stored as beta.md (QMD title = "beta")
+    const targetDocs = await writeRefCollections(path.join(root, "tgt"), {
+      "s1/beta.md": sharedHeadinglessBody,
+    });
+    const targetPath = path.join(root, "target.sqlite");
+    const target = await createStore({
+      dbPath: targetPath,
+      config: {
+        collections: targetDocs,
+        models: { ...models, embed_api_key: "title-key-3" },
+      },
+    });
+    try {
+      await target.update();
+      const seeded = await seedVectorsFromSources(target, [
+        donor1Path,
+        donor2Path,
+      ]);
+      expect(seeded).toEqual({ seededDocs: 0, seededChunks: 0 });
+      const embedRes = await target.embed();
+      expect(embedRes.errors).toBe(0);
+      expect(embedRes.docsProcessed).toBe(1);
+      // Verify QMD embedded with the target's own "beta" title prefix.
+      expect(server.embeddedInputs).toHaveLength(1);
+      expect(server.embeddedInputs[0]).toContain("beta");
+    } finally {
+      await target.close();
+    }
+  });
+
+  it("reads donor rows in a consistent read-only snapshot and closes cleanly without lingering transactions", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "skill-harness-vec-snap-"));
+    roots.push(root);
+    const server = await createMockEmbeddingServer();
+    const docs = await writeCollectionDocs(path.join(root, "docs"), {
+      "meta/s1/meta.md": "# s1\nSnapshot consistency test\n",
+      "body/s1/SKILL.md": "Body for snapshot consistency.\n",
+    });
+    const models = {
+      embed_api_url: server.baseUrl,
+      embed_api_model: "text-embedding-3-small",
+      embed_api_key: "snap-key-1",
+      embed_dimension: 32,
+      generate_api_url: server.baseUrl,
+      generate_api_model: "gpt-4o-mini",
+      generate_api_key: "snap-key-1",
+    };
+    const donorPath = path.join(root, "donor.sqlite");
+    const donor = await createStore({
+      dbPath: donorPath,
+      config: { collections: docs, models },
+    });
+    try {
+      await donor.update();
+      expect((await donor.embed()).errors).toBe(0);
+    } finally {
+      await donor.close();
+    }
+    server.reset();
+
+    // Hold a concurrent WAL writer open on donor while seeding target.
+    const concurrentWriter = await createStore({
+      dbPath: donorPath,
+      config: { collections: docs, models },
+    });
+    const targetPath = path.join(root, "target.sqlite");
+    const target = await createStore({
+      dbPath: targetPath,
+      config: {
+        collections: docs,
+        models: { ...models, embed_api_key: "snap-key-2" },
+      },
+    });
+    try {
+      concurrentWriter.internal.db.exec("BEGIN IMMEDIATE");
+      // Delete donor vector_rows inside uncommitted write transaction;
+      // the reader's BEGIN DEFERRED snapshot must still see the committed rows.
+      concurrentWriter.internal.db.exec("DELETE FROM vector_rows");
+      await target.update();
+      const seeded = await seedVectorsFromSources(target, [donorPath]);
+      expect(seeded.seededDocs).toBe(2);
+      expect(seeded.seededChunks).toBe(2);
+      concurrentWriter.internal.db.exec("ROLLBACK");
+    } finally {
+      if (concurrentWriter.internal.db.inTransaction) {
+        concurrentWriter.internal.db.exec("ROLLBACK");
+      }
+      await concurrentWriter.close();
+      await target.close();
+    }
+  });
+
+  it("refuses to seed into an already-ready target database", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "skill-harness-vec-ready-"));
+    roots.push(root);
+    const server = await createMockEmbeddingServer();
+    const models = {
+      embed_api_url: server.baseUrl,
+      embed_api_model: "text-embedding-3-small",
+      embed_api_key: "ready-key-1",
+      embed_dimension: 32,
+      generate_api_url: server.baseUrl,
+      generate_api_model: "gpt-4o-mini",
+      generate_api_key: "ready-key-1",
+    };
+
+    const donorDocs = await writeCollectionDocs(path.join(root, "donor-docs"), {
+      "meta/s1/meta.md": "# s1\nFirst skill\n",
+      "meta/s2/meta.md": "# s2\nSecond skill\n",
+    });
+    const donorPath = path.join(root, "donor.sqlite");
+    const donor = await createStore({
+      dbPath: donorPath,
+      config: { collections: donorDocs, models },
+    });
+    try {
+      await donor.update();
+      expect((await donor.embed()).errors).toBe(0);
+    } finally {
+      await donor.close();
+    }
+
+    // Target starts ready with s1, then gets s2 added via update() while status stays 'ready'.
+    const targetDocsRoot = path.join(root, "target-docs");
+    const targetDocs = await writeCollectionDocs(targetDocsRoot, {
+      "meta/s1/meta.md": "# s1\nFirst skill\n",
+    });
+    const targetPath = path.join(root, "target.sqlite");
+    const target = await createStore({
+      dbPath: targetPath,
+      config: {
+        collections: targetDocs,
+        models: { ...models, embed_api_key: "ready-key-2" },
+      },
+    });
+    try {
+      await target.update();
+      expect((await target.embed()).errors).toBe(0);
+      await writeCollectionDocs(targetDocsRoot, {
+        "meta/s2/meta.md": "# s2\nSecond skill\n",
+      });
+      await target.update();
+      const before = target.internal.db
+        .prepare("SELECT status FROM embedding_index_state WHERE singleton = 1")
+        .get() as { status: string };
+      expect(before.status).toBe("ready");
+
+      const seeded = await seedVectorsFromSources(target, [donorPath]);
+      expect(seeded).toEqual({ seededDocs: 0, seededChunks: 0 });
+      const status = await target.getStatus();
+      expect(status.needsEmbedding).toBe(1);
+    } finally {
+      await target.close();
+    }
+  });
 });
