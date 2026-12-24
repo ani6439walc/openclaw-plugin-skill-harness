@@ -52,6 +52,14 @@ export interface VectorSeedResult {
 export interface EmbeddingTitlePlan {
   force: boolean;
   plannedNewTitles: Map<string, string>;
+  /**
+   * Hashes that already held at least one reusable vector chunk before
+   * `store.embed()` ran, keyed by `embed_fingerprint`. On non-force runs
+   * (including endpoint-rollback resumes where QMD retains existing chunks
+   * under the restored fingerprint), these hashes cannot be proven newly
+   * embedded during the current run and must not receive new provenance.
+   */
+  preExistingHashesByFingerprint: Map<string, Set<string>>;
 }
 
 function sha256(value: string): string {
@@ -277,18 +285,107 @@ function collectCurrentEmbedTitles(db: DatabaseSync): Map<string, string> {
   return titles;
 }
 
+function collectPreExistingVectorHashes(
+  db: DatabaseSync,
+  model: string,
+): Map<string, Set<string>> {
+  const byFingerprint = new Map<string, Set<string>>();
+  if (!tableExists(db, "content_vectors")) return byFingerprint;
+  const hasVecRows = tableExists(db, VEC_ROWS_TABLE);
+  const rows = (
+    hasVecRows
+      ? db
+          .prepare(
+            `SELECT DISTINCT cv.embed_fingerprint AS fp, cv.hash
+             FROM content_vectors cv
+             WHERE cv.model = ?
+               AND EXISTS (
+                 SELECT 1 FROM ${VEC_ROWS_TABLE} vr
+                 WHERE vr.hash = cv.hash AND vr.seq = cv.seq
+               )`,
+          )
+          .all(model)
+      : db
+          .prepare(
+            `SELECT DISTINCT embed_fingerprint AS fp, hash
+             FROM content_vectors
+             WHERE model = ?`,
+          )
+          .all(model)
+  ) as Array<{ fp?: unknown; hash?: unknown }>;
+  for (const row of rows) {
+    if (typeof row.fp !== "string" || typeof row.hash !== "string") continue;
+    let hashes = byFingerprint.get(row.fp);
+    if (!hashes) {
+      hashes = new Set<string>();
+      byFingerprint.set(row.fp, hashes);
+    }
+    hashes.add(row.hash);
+  }
+  return byFingerprint;
+}
+
+function collectCompleteVectorHashes(
+  db: DatabaseSync,
+  model: string,
+  fingerprint: string,
+): Set<string> {
+  const complete = new Set<string>();
+  if (
+    !tableExists(db, "content_vectors") ||
+    !tableExists(db, VEC_ROWS_TABLE) ||
+    tableExists(db, LEGACY_VEC_TABLE)
+  ) {
+    return complete;
+  }
+  const rows = db
+    .prepare(
+      `SELECT cv.hash
+       FROM content_vectors cv
+       WHERE cv.model = ?
+         AND cv.embed_fingerprint = ?
+       GROUP BY cv.hash
+       HAVING MIN(cv.total_chunks) = MAX(cv.total_chunks)
+          AND MAX(cv.total_chunks) >= 1
+          AND COUNT(*) = MAX(cv.total_chunks)
+          AND MIN(cv.seq) = 0
+          AND MAX(cv.seq) = MAX(cv.total_chunks) - 1
+          AND SUM(
+            CASE
+              WHEN EXISTS (
+                SELECT 1 FROM ${VEC_ROWS_TABLE} vr
+                WHERE vr.hash = cv.hash AND vr.seq = cv.seq
+              ) THEN 1
+              ELSE 0
+            END
+          ) = MAX(cv.total_chunks)`,
+    )
+    .all(model, fingerprint) as Array<{ hash?: unknown }>;
+  for (const row of rows) {
+    if (typeof row.hash === "string") {
+      complete.add(row.hash);
+    }
+  }
+  return complete;
+}
+
 /**
  * Captures the exact title QMD's `store.embed()` will prepend to each newly
  * embedded document hash before `store.embed()` runs.
  * - For `force: true` rebuilds or mismatched/absent provider state, purges all
  *   existing provenance BEFORE `store.embed()` runs so overlapping donor reads,
  *   throws, or shutdown/admission-stop aborts can never observe stale titles
- *   alongside replacement chunks.
+ *   alongside replacement chunks. For non-force mismatch resumes (such as an
+ *   endpoint A -> B (aborted) -> A rollback where QMD retains existing chunks
+ *   under the restored fingerprint), snapshots pre-existing reusable hashes by
+ *   fingerprint so `recordEmbeddingTitleProvenance` never relabels retained
+ *   chunks.
  * - For incremental embeds, purges orphaned provenance rows (hashes with zero
- *   remaining `content_vectors` rows or mismatched provider identity) BEFORE
- *   `store.embed()` runs so a reappearing hash under a new filename cannot
- *   inherit stale provenance, and invalidates any partially embedded hash whose
- *   `MIN(path)` title changed before completion.
+ *   remaining reusable `content_vectors` + `vector_rows` chunks or mismatched
+ *   provider identity) BEFORE `store.embed()` runs so a reappearing or
+ *   re-embedded hash under a new filename cannot inherit stale provenance, and
+ *   invalidates any partially embedded hash whose `MIN(path)` title changed
+ *   before completion.
  */
 export function prepareEmbeddingTitleProvenance(
   store: QMDStore,
@@ -296,8 +393,11 @@ export function prepareEmbeddingTitleProvenance(
 ): EmbeddingTitlePlan {
   const force = options?.force === true;
   const plannedNewTitles = new Map<string, string>();
+  const preExistingHashesByFingerprint = new Map<string, Set<string>>();
   const expected = resolveExpectedProviderIdentity(store);
-  if (!expected) return { force, plannedNewTitles };
+  if (!expected) {
+    return { force, plannedNewTitles, preExistingHashesByFingerprint };
+  }
 
   const db = store.internal.db;
   ensureProvenanceSchema(db);
@@ -316,38 +416,70 @@ export function prepareEmbeddingTitleProvenance(
     // Purge all prior provenance BEFORE destructive/forced rebuild or provider
     // rotation begins so concurrent donor reads and aborted runs fail closed.
     db.exec(`DELETE FROM ${PROVENANCE_TABLE}`);
+    if (!force) {
+      for (const [fp, hashes] of collectPreExistingVectorHashes(
+        db,
+        expected.model,
+      )) {
+        preExistingHashesByFingerprint.set(fp, hashes);
+      }
+    }
     for (const [hash, title] of currentTitles) {
       plannedNewTitles.set(hash, title);
     }
-    return { force, plannedNewTitles };
+    return { force, plannedNewTitles, preExistingHashesByFingerprint };
   }
 
-  // Purge stale-provider and orphaned (zero-vector) provenance rows BEFORE
-  // store.embed() writes replacement chunks so reappearing hashes never keep
-  // a previous filename's title.
+  const hasVecRows = tableExists(db, VEC_ROWS_TABLE);
+  if (tableExists(db, LEGACY_VEC_TABLE)) {
+    db.exec(`DELETE FROM ${PROVENANCE_TABLE}`);
+    return { force, plannedNewTitles, preExistingHashesByFingerprint };
+  }
+
+  // Purge stale-provider and orphaned (zero reusable chunk) provenance rows
+  // BEFORE store.embed() writes replacement chunks so reappearing or
+  // vector-less hashes never keep a previous filename's title.
   db.transaction(() => {
     db.prepare(
       `DELETE FROM ${PROVENANCE_TABLE}
        WHERE model != ? OR embed_fingerprint != ?`,
     ).run(matchingExisting.model, matchingExisting.fingerprint);
-    db.prepare(
-      `DELETE FROM ${PROVENANCE_TABLE}
-       WHERE model = ? AND embed_fingerprint = ?
-         AND NOT EXISTS (
-           SELECT 1 FROM content_vectors cv
-           WHERE cv.hash = ${PROVENANCE_TABLE}.hash
-             AND cv.model = ${PROVENANCE_TABLE}.model
-             AND cv.embed_fingerprint = ${PROVENANCE_TABLE}.embed_fingerprint
-         )`,
-    ).run(matchingExisting.model, matchingExisting.fingerprint);
+    if (!hasVecRows) {
+      db.exec(`DELETE FROM ${PROVENANCE_TABLE}`);
+    } else {
+      db.prepare(
+        `DELETE FROM ${PROVENANCE_TABLE}
+         WHERE model = ? AND embed_fingerprint = ?
+           AND NOT EXISTS (
+             SELECT 1 FROM content_vectors cv
+             WHERE cv.hash = ${PROVENANCE_TABLE}.hash
+               AND cv.model = ${PROVENANCE_TABLE}.model
+               AND cv.embed_fingerprint = ${PROVENANCE_TABLE}.embed_fingerprint
+               AND EXISTS (
+                 SELECT 1 FROM ${VEC_ROWS_TABLE} vr
+                 WHERE vr.hash = cv.hash AND vr.seq = cv.seq
+               )
+           )`,
+      ).run(matchingExisting.model, matchingExisting.fingerprint);
+    }
   }).immediate();
 
-  if (currentTitles.size === 0) return { force, plannedNewTitles };
+  if (currentTitles.size === 0) {
+    return { force, plannedNewTitles, preExistingHashesByFingerprint };
+  }
+
+  if (!hasVecRows) {
+    for (const [hash, title] of currentTitles) {
+      plannedNewTitles.set(hash, title);
+    }
+    return { force, plannedNewTitles, preExistingHashesByFingerprint };
+  }
 
   const existingCounts = new Map<
     string,
     {
       count: number;
+      reusableCount: number;
       minTotal: number;
       maxTotal: number;
       minSeq: number;
@@ -356,24 +488,40 @@ export function prepareEmbeddingTitleProvenance(
   >();
   const rows = db
     .prepare(
-      `SELECT hash, COUNT(*) AS cnt, MIN(total_chunks) AS min_total,
-              MAX(total_chunks) AS max_total, MIN(seq) AS min_seq, MAX(seq) AS max_seq
-       FROM content_vectors
-       WHERE model = ? AND embed_fingerprint = ?
-       GROUP BY hash`,
+      `SELECT cv.hash,
+              COUNT(*) AS cnt,
+              SUM(
+                CASE
+                  WHEN EXISTS (
+                    SELECT 1 FROM ${VEC_ROWS_TABLE} vr
+                    WHERE vr.hash = cv.hash AND vr.seq = cv.seq
+                  ) THEN 1
+                  ELSE 0
+                END
+              ) AS reusable_cnt,
+              MIN(cv.total_chunks) AS min_total,
+              MAX(cv.total_chunks) AS max_total,
+              MIN(cv.seq) AS min_seq,
+              MAX(cv.seq) AS max_seq
+       FROM content_vectors cv
+       WHERE cv.model = ? AND cv.embed_fingerprint = ?
+       GROUP BY cv.hash`,
     )
     .all(matchingExisting.model, matchingExisting.fingerprint) as Array<{
     hash?: unknown;
     cnt?: unknown;
+    reusable_cnt?: unknown;
     min_total?: unknown;
     max_total?: unknown;
     min_seq?: unknown;
     max_seq?: unknown;
   }>;
+  const existingMatchingHashes = new Set<string>();
   for (const row of rows) {
     if (
       typeof row.hash === "string" &&
       typeof row.cnt === "number" &&
+      typeof row.reusable_cnt === "number" &&
       typeof row.min_total === "number" &&
       typeof row.max_total === "number" &&
       typeof row.min_seq === "number" &&
@@ -381,12 +529,22 @@ export function prepareEmbeddingTitleProvenance(
     ) {
       existingCounts.set(row.hash, {
         count: row.cnt,
+        reusableCount: row.reusable_cnt,
         minTotal: row.min_total,
         maxTotal: row.max_total,
         minSeq: row.min_seq,
         maxSeq: row.max_seq,
       });
+      if (row.reusable_cnt > 0) {
+        existingMatchingHashes.add(row.hash);
+      }
     }
+  }
+  if (existingMatchingHashes.size > 0) {
+    preExistingHashesByFingerprint.set(
+      matchingExisting.fingerprint,
+      existingMatchingHashes,
+    );
   }
 
   const selectProv = db.prepare(
@@ -400,13 +558,15 @@ export function prepareEmbeddingTitleProvenance(
 
   for (const [hash, title] of currentTitles) {
     const existing = existingCounts.get(hash);
-    if (!existing || existing.count === 0) {
+    if (!existing || existing.reusableCount === 0) {
       plannedNewTitles.set(hash, title);
       continue;
     }
     const isComplete =
       existing.minTotal === existing.maxTotal &&
+      existing.maxTotal >= 1 &&
       existing.count === existing.maxTotal &&
+      existing.reusableCount === existing.maxTotal &&
       existing.minSeq === 0 &&
       existing.maxSeq === existing.maxTotal - 1;
     if (!isComplete) {
@@ -427,13 +587,17 @@ export function prepareEmbeddingTitleProvenance(
     }
   }
 
-  return { force, plannedNewTitles };
+  return { force, plannedNewTitles, preExistingHashesByFingerprint };
 }
 
 /**
- * Records immutable `(hash, model, embed_fingerprint) -> title` provenance for
- * every planned hash that now has committed `content_vectors` under the active
- * provider identity. Safe to run in `finally` after partial `store.embed()`
+ * Records immutable `(hash, model, embed_fingerprint) -> title` provenance
+ * strictly for planned hashes proven newly embedded and complete
+ * (`content_vectors` + `vector_rows` for all `0..total_chunks - 1`) under the
+ * active provider identity during this run. On non-force runs, excludes any
+ * hash that already held reusable vector chunks under the active fingerprint
+ * before `store.embed()` ran so retained chunks on endpoint rollbacks are
+ * never relabeled. Safe to run in `finally` after partial `store.embed()`
  * failures; skips recording if `embedding_index_state` does not match the
  * current provider. For `force: true` rebuilds, clears provenance fail-closed
  * if `store.embed()` threw before returning.
@@ -456,14 +620,18 @@ export function recordEmbeddingTitleProvenance(
   if (!currentState || !matchesProviderIdentity(currentState, expected)) {
     return;
   }
-  if (!tableExists(db, "content_vectors")) return;
+  if (
+    !tableExists(db, "content_vectors") ||
+    !tableExists(db, VEC_ROWS_TABLE) ||
+    tableExists(db, LEGACY_VEC_TABLE)
+  ) {
+    return;
+  }
 
   ensureProvenanceSchema(db);
-  const hasVector = db.prepare(
-    `SELECT 1 FROM content_vectors
-     WHERE hash = ? AND model = ? AND embed_fingerprint = ?
-     LIMIT 1`,
-  );
+  const preExistingForCurrent = plan.force
+    ? undefined
+    : plan.preExistingHashesByFingerprint.get(currentState.fingerprint);
   const insertProv = db.prepare(
     `INSERT OR REPLACE INTO ${PROVENANCE_TABLE} (hash, model, embed_fingerprint, title)
      VALUES (?, ?, ?, ?)`,
@@ -480,11 +648,15 @@ export function recordEmbeddingTitleProvenance(
     } else {
       purgeStale.run(currentState.model, currentState.fingerprint);
     }
+    if (plan.plannedNewTitles.size === 0) return;
+    const completeHashes = collectCompleteVectorHashes(
+      db,
+      currentState.model,
+      currentState.fingerprint,
+    );
     for (const [hash, title] of plan.plannedNewTitles) {
-      if (
-        hasVector.get(hash, currentState.model, currentState.fingerprint) !==
-        undefined
-      ) {
+      if (preExistingForCurrent?.has(hash)) continue;
+      if (completeHashes.has(hash)) {
         insertProv.run(
           hash,
           currentState.model,

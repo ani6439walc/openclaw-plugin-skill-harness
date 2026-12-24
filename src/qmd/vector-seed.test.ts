@@ -42,7 +42,7 @@ async function embedWithProvenance(
   }
 }
 
-async function createMockEmbeddingServer() {
+async function createMockEmbeddingServer(options?: { fail?: boolean }) {
   const embeddedInputs: string[] = [];
   let requestCount = 0;
   const server = createServer((req, res) => {
@@ -54,6 +54,11 @@ async function createMockEmbeddingServer() {
         return;
       }
       requestCount += 1;
+      if (options?.fail) {
+        res.writeHead(500, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: { message: "simulated outage" } }));
+        return;
+      }
       const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
         input: string[];
         model: string;
@@ -954,6 +959,440 @@ describe("seedVectorsFromSources", () => {
       }
     } finally {
       await donor.close();
+    }
+  });
+
+  it("does not relabel retained endpoint-A vectors after interrupted A->B->A endpoint rollback", async () => {
+    const root = await mkdtemp(
+      path.join(tmpdir(), "skill-harness-vec-endpoint-rollback-"),
+    );
+    roots.push(root);
+    const serverA = await createMockEmbeddingServer();
+    const serverB = await createMockEmbeddingServer({ fail: true });
+    const sharedBody =
+      "Headingless body surviving A->B->A endpoint rollback.\n";
+    const freshBody = "Fresh headingless body added on rollback to A.\n";
+
+    const modelsA = {
+      embed_api_url: serverA.baseUrl,
+      embed_api_model: "text-embedding-3-small",
+      embed_api_key: "rollback-key-a",
+      embed_dimension: 32,
+      generate_api_url: serverA.baseUrl,
+      generate_api_model: "gpt-4o-mini",
+      generate_api_key: "rollback-key-a",
+    };
+    const modelsB = {
+      ...modelsA,
+      embed_api_url: serverB.baseUrl,
+      embed_api_key: "rollback-key-b",
+    };
+
+    const donorDocsRoot = path.join(root, "donor-docs");
+    await mkdir(path.join(donorDocsRoot, "references", "s1"), {
+      recursive: true,
+    });
+    const alphaFile = path.join(donorDocsRoot, "references", "s1", "alpha.md");
+    const betaFile = path.join(donorDocsRoot, "references", "s1", "beta.md");
+    const gammaFile = path.join(donorDocsRoot, "references", "s1", "gamma.md");
+    await writeFile(alphaFile, sharedBody, "utf8");
+    const donorCollections = {
+      "skill-references": {
+        path: path.join(donorDocsRoot, "references"),
+        pattern: "**/*",
+      },
+    };
+    const donorPath = path.join(root, "donor.sqlite");
+
+    // Step 1: Embed alpha.md under endpoint A -> records provenance (hash, A) -> "alpha".
+    let sharedHash: string;
+    let fingerprintA: string;
+    const donorA = await createStore({
+      dbPath: donorPath,
+      config: { collections: donorCollections, models: modelsA },
+    });
+    try {
+      await donorA.update();
+      expect((await embedWithProvenance(donorA)).errors).toBe(0);
+      expect(serverA.embeddedInputs).toHaveLength(1);
+      expect(serverA.embeddedInputs[0]).toContain("alpha");
+      const docRow = donorA.internal.db
+        .prepare("SELECT hash FROM documents WHERE path = 's1/alpha.md'")
+        .get() as { hash: string };
+      sharedHash = docRow.hash;
+      const stateA = donorA.internal.db
+        .prepare(
+          "SELECT fingerprint FROM embedding_index_state WHERE singleton = 1",
+        )
+        .get() as { fingerprint: string };
+      fingerprintA = stateA.fingerprint;
+      expect(
+        donorA.internal.db
+          .prepare(
+            "SELECT title FROM skill_harness_vector_provenance WHERE hash = ? AND embed_fingerprint = ?",
+          )
+          .get(sharedHash, fingerprintA),
+      ).toEqual({ title: "alpha" });
+    } finally {
+      await donorA.close();
+    }
+    serverA.reset();
+
+    // Step 2: Rotate endpoint A -> B and abort mid-flight right after QMD's
+    // beginEmbeddingBuild flips embedding_index_state to endpoint B (before
+    // repairVectorOnlyEmbeddingRows runs), leaving complete A vector rows intact.
+    const donorB = await createStore({
+      dbPath: donorPath,
+      config: { collections: donorCollections, models: modelsB },
+    });
+    try {
+      donorB.internal.ensureVecTable = () => {
+        throw new Error("simulated mid-flight abort after beginEmbeddingBuild");
+      };
+      await expect(embedWithProvenance(donorB)).rejects.toThrow(
+        "simulated mid-flight abort after beginEmbeddingBuild",
+      );
+      // Simulate the crashed B run's build lease expiring before rollback.
+      donorB.internal.db
+        .prepare(
+          "UPDATE embedding_index_state SET lease_expires_at = 0 WHERE singleton = 1",
+        )
+        .run();
+      const stateB = donorB.internal.db
+        .prepare(
+          "SELECT fingerprint, status FROM embedding_index_state WHERE singleton = 1",
+        )
+        .get() as { fingerprint: string; status: string };
+      expect(stateB.fingerprint).not.toBe(fingerprintA);
+      expect(stateB.status).toBe("building");
+      // Complete endpoint-A content_vectors and vector_rows must still be intact.
+      expect(
+        donorB.internal.db
+          .prepare(
+            "SELECT COUNT(*) AS cnt FROM content_vectors WHERE hash = ? AND embed_fingerprint = ?",
+          )
+          .get(sharedHash, fingerprintA),
+      ).toEqual({ cnt: 1 });
+      expect(
+        donorB.internal.db
+          .prepare("SELECT COUNT(*) AS cnt FROM vector_rows WHERE hash = ?")
+          .get(sharedHash),
+      ).toEqual({ cnt: 1 });
+    } finally {
+      await donorB.close();
+    }
+
+    // Step 3: Roll back to endpoint A with the same body now under beta.md
+    // (plus a genuinely new gamma.md to confirm new embeds still record provenance).
+    await rm(alphaFile);
+    await writeFile(betaFile, sharedBody, "utf8");
+    await writeFile(gammaFile, freshBody, "utf8");
+
+    let gammaHash: string;
+    const donorRollbackA = await createStore({
+      dbPath: donorPath,
+      config: { collections: donorCollections, models: modelsA },
+    });
+    try {
+      await donorRollbackA.update();
+      const gammaRow = donorRollbackA.internal.db
+        .prepare("SELECT hash FROM documents WHERE path = 's1/gamma.md'")
+        .get() as { hash: string };
+      gammaHash = gammaRow.hash;
+
+      // Non-force mismatch resume: state is B while active provider is A.
+      // QMD flips state back to A and skips the retained complete A chunk for sharedHash,
+      // embedding only gamma.md.
+      const embedResRollback = await embedWithProvenance(donorRollbackA);
+      expect(embedResRollback.errors).toBe(0);
+      expect(serverA.embeddedInputs).toHaveLength(1);
+      expect(serverA.embeddedInputs[0]).toContain("gamma");
+
+      // Retained chunk MUST NOT be relabeled as "beta".
+      expect(
+        donorRollbackA.internal.db
+          .prepare(
+            "SELECT title FROM skill_harness_vector_provenance WHERE hash = ? AND embed_fingerprint = ?",
+          )
+          .get(sharedHash, fingerprintA),
+      ).toBeUndefined();
+
+      // Newly embedded gamma.md SHOULD record provenance "gamma".
+      expect(
+        donorRollbackA.internal.db
+          .prepare(
+            "SELECT title FROM skill_harness_vector_provenance WHERE hash = ? AND embed_fingerprint = ?",
+          )
+          .get(gammaHash, fingerprintA),
+      ).toEqual({ title: "gamma" });
+    } finally {
+      await donorRollbackA.close();
+    }
+    serverA.reset();
+
+    // Step 4: Downstream target with beta.md MUST decline the unproven retained vector,
+    // while a downstream target with gamma.md CAN safely reuse its newly embedded vector.
+    const betaTgtRoot = path.join(root, "tgt-beta");
+    await mkdir(path.join(betaTgtRoot, "references", "s1"), {
+      recursive: true,
+    });
+    await writeFile(
+      path.join(betaTgtRoot, "references", "s1", "beta.md"),
+      sharedBody,
+      "utf8",
+    );
+    const betaTarget = await createStore({
+      dbPath: path.join(root, "tgt-beta.sqlite"),
+      config: {
+        collections: {
+          "skill-references": {
+            path: path.join(betaTgtRoot, "references"),
+            pattern: "**/*",
+          },
+        },
+        models: { ...modelsA, embed_api_key: "rollback-key-tgt-beta" },
+      },
+    });
+    try {
+      await betaTarget.update();
+      expect(await seedVectorsFromSources(betaTarget, [donorPath])).toEqual({
+        seededDocs: 0,
+        seededChunks: 0,
+      });
+    } finally {
+      await betaTarget.close();
+    }
+
+    const gammaTgtRoot = path.join(root, "tgt-gamma");
+    await mkdir(path.join(gammaTgtRoot, "references", "s1"), {
+      recursive: true,
+    });
+    await writeFile(
+      path.join(gammaTgtRoot, "references", "s1", "gamma.md"),
+      freshBody,
+      "utf8",
+    );
+    const gammaTarget = await createStore({
+      dbPath: path.join(root, "tgt-gamma.sqlite"),
+      config: {
+        collections: {
+          "skill-references": {
+            path: path.join(gammaTgtRoot, "references"),
+            pattern: "**/*",
+          },
+        },
+        models: { ...modelsA, embed_api_key: "rollback-key-tgt-gamma" },
+      },
+    });
+    try {
+      await gammaTarget.update();
+      expect(await seedVectorsFromSources(gammaTarget, [donorPath])).toEqual({
+        seededDocs: 1,
+        seededChunks: 1,
+      });
+    } finally {
+      await gammaTarget.close();
+    }
+  });
+
+  it("purges stale provenance and requires complete vector_rows before recording on metadata-only resume", async () => {
+    const root = await mkdtemp(
+      path.join(tmpdir(), "skill-harness-vec-meta-only-"),
+    );
+    roots.push(root);
+    let failServer = false;
+    const server = createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (chunk: Buffer) => chunks.push(chunk));
+      req.on("end", () => {
+        if (req.method !== "POST" || req.url !== "/v1/embeddings") {
+          res.writeHead(404).end();
+          return;
+        }
+        if (failServer) {
+          res.writeHead(500, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: { message: "simulated failure" } }));
+          return;
+        }
+        const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
+          input: string[];
+          model: string;
+          dimensions?: number;
+        };
+        const dim = parsed.dimensions ?? 32;
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            object: "list",
+            model: parsed.model,
+            data: parsed.input.map((text, index) => ({
+              object: "embedding",
+              index,
+              embedding: Array.from(
+                { length: dim },
+                (_, i) => ((text.length + i + 1) % 97) / 97,
+              ),
+            })),
+            usage: { prompt_tokens: 10, total_tokens: 10 },
+          }),
+        );
+      });
+    });
+    servers.push(server);
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(0, "127.0.0.1", () => resolve());
+    });
+    const addr = server.address();
+    if (!addr || typeof addr === "string") throw new Error("missing address");
+    const baseUrl = `http://127.0.0.1:${addr.port}/v1`;
+
+    const models = {
+      embed_api_url: baseUrl,
+      embed_api_model: "text-embedding-3-small",
+      embed_api_key: "meta-only-key",
+      embed_dimension: 32,
+      generate_api_url: baseUrl,
+      generate_api_model: "gpt-4o-mini",
+      generate_api_key: "meta-only-key",
+    };
+
+    const sharedBody = "Metadata-only vector_rows recovery headingless body.\n";
+    const docsRoot = path.join(root, "donor-docs");
+    await mkdir(path.join(docsRoot, "references", "s1"), { recursive: true });
+    const alphaFile = path.join(docsRoot, "references", "s1", "alpha.md");
+    const betaFile = path.join(docsRoot, "references", "s1", "beta.md");
+    await writeFile(alphaFile, sharedBody, "utf8");
+    await writeFile(betaFile, sharedBody, "utf8");
+    const collections = {
+      "skill-references": {
+        path: path.join(docsRoot, "references"),
+        pattern: "**/*",
+      },
+    };
+    const donorPath = path.join(root, "donor.sqlite");
+    const donor = await createStore({
+      dbPath: donorPath,
+      config: { collections, models },
+    });
+    try {
+      // Embed alpha+beta -> provenance records "alpha".
+      await donor.update();
+      expect((await embedWithProvenance(donor)).errors).toBe(0);
+      const { hash } = donor.internal.db
+        .prepare("SELECT hash FROM documents WHERE path = 's1/beta.md'")
+        .get() as { hash: string };
+
+      // Edit alpha away so beta is MIN(path), and remove partition vector rows
+      // while leaving metadata-only content_vectors intact.
+      await writeFile(alphaFile, "Distinct edited alpha body.\n", "utf8");
+      await donor.update();
+      donor.internal.db
+        .prepare(
+          "DELETE FROM vectors_by_collection WHERE rowid IN (SELECT id FROM vector_rows WHERE hash = ?)",
+        )
+        .run(hash);
+      donor.internal.db
+        .prepare("DELETE FROM vector_rows WHERE hash = ?")
+        .run(hash);
+
+      // Step 1: Failing embed must purge stale "alpha" provenance pre-embed and
+      // NOT record "beta" from metadata-only content_vectors post-attempt.
+      failServer = true;
+      const failPlan = prepareEmbeddingTitleProvenance(donor);
+      expect(
+        donor.internal.db
+          .prepare(
+            "SELECT title FROM skill_harness_vector_provenance WHERE hash = ?",
+          )
+          .get(hash),
+      ).toBeUndefined();
+      expect((await donor.embed()).errors).toBeGreaterThan(0);
+      recordEmbeddingTitleProvenance(donor, failPlan);
+      expect(
+        donor.internal.db
+          .prepare(
+            "SELECT title FROM skill_harness_vector_provenance WHERE hash = ?",
+          )
+          .get(hash),
+      ).toBeUndefined();
+
+      // Step 2: Subsequent succeeding embed genuinely re-embeds under "beta"
+      // with complete vector_rows and records provenance "beta".
+      failServer = false;
+      expect((await embedWithProvenance(donor)).errors).toBe(0);
+      expect(
+        donor.internal.db
+          .prepare(
+            "SELECT title FROM skill_harness_vector_provenance WHERE hash = ?",
+          )
+          .get(hash),
+      ).toEqual({ title: "beta" });
+    } finally {
+      await donor.close();
+    }
+
+    // Downstream alpha.md must decline; downstream beta.md can reuse.
+    const alphaTgtRoot = path.join(root, "tgt-alpha");
+    await mkdir(path.join(alphaTgtRoot, "references", "s1"), {
+      recursive: true,
+    });
+    await writeFile(
+      path.join(alphaTgtRoot, "references", "s1", "alpha.md"),
+      sharedBody,
+      "utf8",
+    );
+    const alphaTarget = await createStore({
+      dbPath: path.join(root, "tgt-alpha.sqlite"),
+      config: {
+        collections: {
+          "skill-references": {
+            path: path.join(alphaTgtRoot, "references"),
+            pattern: "**/*",
+          },
+        },
+        models: { ...models, embed_api_key: "meta-only-tgt-alpha" },
+      },
+    });
+    try {
+      await alphaTarget.update();
+      expect(await seedVectorsFromSources(alphaTarget, [donorPath])).toEqual({
+        seededDocs: 0,
+        seededChunks: 0,
+      });
+    } finally {
+      await alphaTarget.close();
+    }
+
+    const betaTgtRoot = path.join(root, "tgt-beta");
+    await mkdir(path.join(betaTgtRoot, "references", "s1"), {
+      recursive: true,
+    });
+    await writeFile(
+      path.join(betaTgtRoot, "references", "s1", "beta.md"),
+      sharedBody,
+      "utf8",
+    );
+    const betaTarget = await createStore({
+      dbPath: path.join(root, "tgt-beta.sqlite"),
+      config: {
+        collections: {
+          "skill-references": {
+            path: path.join(betaTgtRoot, "references"),
+            pattern: "**/*",
+          },
+        },
+        models: { ...models, embed_api_key: "meta-only-tgt-beta" },
+      },
+    });
+    try {
+      await betaTarget.update();
+      expect(await seedVectorsFromSources(betaTarget, [donorPath])).toEqual({
+        seededDocs: 1,
+        seededChunks: 1,
+      });
+    } finally {
+      await betaTarget.close();
     }
   });
 });
