@@ -142,7 +142,8 @@ export function createTurnFinalization({
   pendingNativeRuns: Map<string, PendingNativeRun>;
 }) {
   const { api, config } = deps;
-  const { flushToolFallbacks, rememberFlushedToolCall } = tools;
+  const { flushToolFallbacks, resolveStagedEntries, rememberFlushedToolCall } =
+    tools;
   const loadReviewSubagent =
     deps.loadReviewSubagent ?? (() => import("../review/subagent.js"));
   const reviewer: NonNullable<HookDeps["reviewer"]> =
@@ -476,7 +477,7 @@ export function createTurnFinalization({
     };
     if (association) {
       rememberObservedAttempt(association, attempt);
-      await flushToolFallbacks(association);
+      await flushToolFallbacks(association, ctx.agentId);
     } else if (pending) {
       const slot = sessionKey ? `key:${sessionKey}` : "";
       const attempts = pending.attempts;
@@ -679,7 +680,10 @@ export function createTurnFinalization({
     }, 25_000);
     slowTimer.unref?.();
     try {
-      const stagedEntries = toolFallbacks.listForAssociation(association);
+      const stagedEntries = await resolveStagedEntries(
+        association,
+        ctx.agentId,
+      );
       const stagedToolFallbacks = stagedEntries.map(
         ([, { fallback, skillUsed }]) =>
           skillUsed ? { ...fallback, skillUsed } : fallback,

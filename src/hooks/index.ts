@@ -15,6 +15,7 @@ import { TurnAssociationRegistry } from "./turn-associations.js";
 import { ToolFallbackRegistry } from "./tool-fallback-registry.js";
 import { createTurnResolver } from "./resolve-associated-turn.js";
 import { createToolLifecycle } from "./tool-lifecycle.js";
+import { findAvailableSkill } from "../skills/indexer.js";
 import { createTurnFinalization } from "./turn-finalization.js";
 import { createPromptHooks } from "./prompt-hooks.js";
 import type { PendingNativeRun } from "./pending-native-run.js";
@@ -39,10 +40,44 @@ export function createHookHandlers(deps: HookDeps) {
     deps.turnAssociations ?? new TurnAssociationRegistry();
   const resolveAssociatedTurn = createTurnResolver(turnAssociations);
   const toolFallbacks = deps.toolFallbacks ?? new ToolFallbackRegistry();
+  const resolveSkillPath = async (
+    agentId: string,
+    skillName: string,
+  ): Promise<string | undefined> => {
+    const normalized = skillName.trim().toLowerCase();
+    if (!normalized) return;
+    if (deps.reviewSkillResolver) {
+      const skills = await deps.reviewSkillResolver({
+        api: deps.api,
+        agentId,
+        bundledSkillsDir: deps.bundledSkillsDir,
+        nativeBundledSkillsDir: await deps.getNativeBundledSkillsDir?.(),
+        sharedRoots: deps.getSharedRoots?.(),
+        usageStats: {},
+      });
+      return skills.find((skill) => skill.name.toLowerCase() === normalized)
+        ?.location;
+    }
+    if (
+      typeof deps.api.runtime?.agent?.resolveAgentWorkspaceDir !== "function"
+    ) {
+      return;
+    }
+    const found = await findAvailableSkill({
+      api: deps.api,
+      agentId,
+      name: skillName,
+      bundledSkillsDir: deps.bundledSkillsDir,
+      nativeBundledSkillsDir: await deps.getNativeBundledSkillsDir?.(),
+      sharedRoots: deps.getSharedRoots?.(),
+    });
+    return found?.location;
+  };
   const tools = createToolLifecycle(
     tracker,
     resolveAssociatedTurn,
     toolFallbacks,
+    resolveSkillPath,
   );
   const promptExecutions = new PromptExecutions<string | undefined>(
     deps.api.lifecycle?.signal,

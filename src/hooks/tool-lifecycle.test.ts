@@ -572,4 +572,349 @@ description: Navigate Tokyo.
     expect(reviewScheduler.schedule).not.toHaveBeenCalled();
     expect(toolFallbacks.get("tool-a")).toBeDefined();
   });
+
+  describe("truncated skill_view results across hook paths", () => {
+    const largeContent =
+      "---\nname: large-workflow\ndescription: Large synthetic skill.\n---\n" +
+      "# Section\nDetailed synthetic instructions.\n".repeat(260);
+    const makeTruncatedJson = (payload: unknown): string => {
+      const json = JSON.stringify(payload, null, 2);
+      expect(json.length).toBeGreaterThan(8_500);
+      return `${json.slice(0, 8_000)}\n…(truncated)…`;
+    };
+
+    it("records truncated successful skill_view via onAfterToolCall, resolves missing path from catalog, and deduplicates same-turn loads", async () => {
+      const sessionKey = "agent:main:direct:synthetic-trunc-after";
+      const turnAssociations = seedAssociation(
+        "session-trunc-after",
+        "turn-trunc-after",
+        undefined,
+        sessionKey,
+      );
+      await defaultTracker.preparePromptTurn({
+        sessionId: "session-trunc-after",
+        sessionKey,
+        agentId: "main",
+        runId: "turn-trunc-after",
+        input: "load large workflow",
+        startedAt: "2026-12-24T00:00:00.000Z",
+      });
+      const handlers = createHandlers(
+        {},
+        {
+          turnAssociations,
+          reviewSkillResolver: vi.fn().mockResolvedValue([
+            {
+              name: "large-workflow",
+              description: "Large synthetic skill.",
+              location: "/catalog/large-workflow/SKILL.md",
+            },
+          ]),
+        },
+      );
+      const truncatedCutoffPath = makeTruncatedJson({
+        success: true,
+        name: "large-workflow",
+        description: "Large synthetic skill.",
+        content: largeContent,
+        path: "/catalog/large-workflow/SKILL.md",
+      });
+
+      await handlers.onAfterToolCall(
+        {
+          toolCallId: "call-trunc-1",
+          toolName: "skill_view",
+          params: { name: "large-workflow" },
+          result: {
+            content: [{ type: "text", text: truncatedCutoffPath }],
+          },
+          durationMs: 12,
+        },
+        { sessionId: "session-trunc-after", sessionKey, agentId: "main" },
+      );
+      await handlers.onAfterToolCall(
+        {
+          toolCallId: "call-trunc-2",
+          toolName: "skill_view",
+          params: { name: "large-workflow" },
+          result: {
+            content: [{ type: "text", text: truncatedCutoffPath }],
+          },
+          durationMs: 8,
+        },
+        { sessionId: "session-trunc-after", sessionKey, agentId: "main" },
+      );
+
+      const state = defaultTracker.getTurnState(
+        "session-trunc-after",
+        "turn-trunc-after",
+      );
+      expect(state?.skillsUsed).toEqual([
+        {
+          name: "large-workflow",
+          path: "/catalog/large-workflow/SKILL.md",
+          description: "Large synthetic skill.",
+        },
+      ]);
+      expect(state?.toolCalls).toHaveLength(2);
+      expect(state?.toolCalls?.every((call) => call.success === true)).toBe(
+        true,
+      );
+    });
+
+    it("rejects truncated failure, auxiliary file, review_inspection, and params-only skill_view calls in onAfterToolCall", async () => {
+      const sessionKey = "agent:main:direct:synthetic-trunc-after-neg";
+      const { handlers, record } = createExactTurnToolHarness({ sessionKey });
+
+      const truncatedFailure = makeTruncatedJson({
+        success: false,
+        error: `Failed to read skill: ${"failure detail ".repeat(700)}`,
+      });
+      await handlers.onAfterToolCall(
+        {
+          toolCallId: "call-fail",
+          toolName: "skill_view",
+          params: { name: "broken-skill" },
+          result: { content: [{ type: "text", text: truncatedFailure }] },
+        },
+        { sessionKey },
+      );
+      expect(record).toHaveBeenLastCalledWith(
+        "session-1",
+        expect.objectContaining({
+          current: expect.objectContaining({
+            skillsUsed: undefined,
+            toolCalls: [
+              expect.objectContaining({
+                name: "skill_view",
+                success: false,
+                result: undefined,
+                error: truncatedFailure.slice(0, 200),
+              }),
+            ],
+          }),
+        }),
+      );
+
+      const truncatedAux = makeTruncatedJson({
+        success: true,
+        name: "large-workflow",
+        file: "references/appendix.md",
+        content: largeContent,
+      });
+      await handlers.onAfterToolCall(
+        {
+          toolCallId: "call-aux",
+          toolName: "skill_view",
+          params: {
+            name: "large-workflow",
+            file_path: "references/appendix.md",
+          },
+          result: { content: [{ type: "text", text: truncatedAux }] },
+        },
+        { sessionKey },
+      );
+      expect(record).toHaveBeenLastCalledWith(
+        "session-1",
+        expect.objectContaining({
+          current: expect.objectContaining({
+            skillsUsed: undefined,
+            toolCalls: [expect.objectContaining({ success: true })],
+          }),
+        }),
+      );
+
+      const truncatedReview = makeTruncatedJson({
+        success: true,
+        review_inspection: true,
+        name: "large-workflow",
+        content: largeContent,
+      });
+      await handlers.onAfterToolCall(
+        {
+          toolCallId: "call-review",
+          toolName: "skill_view",
+          params: { name: "large-workflow" },
+          result: { content: [{ type: "text", text: truncatedReview }] },
+        },
+        { sessionKey },
+      );
+      expect(record).toHaveBeenLastCalledWith(
+        "session-1",
+        expect.objectContaining({
+          current: expect.objectContaining({
+            skillsUsed: undefined,
+          }),
+        }),
+      );
+
+      // Params name alone without confirmed result success must not count.
+      await handlers.onAfterToolCall(
+        {
+          toolCallId: "call-params-only",
+          toolName: "skill_view",
+          params: { name: "large-workflow" },
+          result: undefined,
+        },
+        { sessionKey },
+      );
+      expect(record).toHaveBeenLastCalledWith(
+        "session-1",
+        expect.objectContaining({
+          current: expect.objectContaining({
+            skillsUsed: undefined,
+          }),
+        }),
+      );
+    });
+
+    it("handles truncated success, failure, auxiliary, review_inspection, and params-only results in onToolResultPersist", async () => {
+      const sessionKey = "agent:main:direct:synthetic-trunc-persist";
+      const turnAssociations = seedAssociation(
+        "session-trunc-persist",
+        "turn-trunc-persist",
+        undefined,
+        sessionKey,
+      );
+      await defaultTracker.preparePromptTurn({
+        sessionId: "session-trunc-persist",
+        sessionKey,
+        agentId: "main",
+        runId: "turn-trunc-persist",
+        input: "persist truncated skill_view",
+        startedAt: "2026-12-24T00:00:00.000Z",
+      });
+      const handlers = createHandlers(
+        {},
+        {
+          turnAssociations,
+          reviewSkillResolver: vi.fn().mockResolvedValue([
+            {
+              name: "large-workflow",
+              description: "Large synthetic skill.",
+              location: "/catalog/large-workflow/SKILL.md",
+            },
+          ]),
+        },
+      );
+
+      const truncatedSuccess = makeTruncatedJson({
+        success: true,
+        name: "large-workflow",
+        description: "Large synthetic skill.",
+        content: largeContent,
+        path: "/catalog/large-workflow/SKILL.md",
+      });
+      const truncatedFailure = makeTruncatedJson({
+        success: false,
+        error: `Failed to read skill: ${"failure detail ".repeat(700)}`,
+      });
+      const truncatedAux = makeTruncatedJson({
+        success: true,
+        name: "aux-skill",
+        file: "references/guide.md",
+        content: largeContent,
+      });
+      const truncatedReview = makeTruncatedJson({
+        success: true,
+        review_inspection: true,
+        name: "review-skill",
+        content: largeContent,
+      });
+
+      const cases: Array<{
+        id: string;
+        params: Record<string, unknown>;
+        text: string;
+      }> = [
+        {
+          id: "persist-ok-1",
+          params: { name: "large-workflow" },
+          text: truncatedSuccess,
+        },
+        {
+          id: "persist-ok-2",
+          params: { name: "large-workflow" },
+          text: truncatedSuccess,
+        },
+        {
+          id: "persist-fail",
+          params: { name: "broken-skill" },
+          text: truncatedFailure,
+        },
+        {
+          id: "persist-aux",
+          params: { name: "aux-skill", file_path: "references/guide.md" },
+          text: truncatedAux,
+        },
+        {
+          id: "persist-review",
+          params: { name: "review-skill" },
+          text: truncatedReview,
+        },
+        {
+          id: "persist-params-only",
+          params: { name: "params-only-skill" },
+          text: "",
+        },
+      ];
+
+      for (const item of cases) {
+        await handlers.onBeforeToolCall(
+          {
+            toolName: "skill_view",
+            params: item.params,
+            toolCallId: item.id,
+          },
+          {
+            sessionId: "session-trunc-persist",
+            sessionKey,
+            agentId: "main",
+            toolName: "skill_view",
+            toolCallId: item.id,
+          },
+        );
+        handlers.onToolResultPersist(
+          {
+            toolName: "skill_view",
+            toolCallId: item.id,
+            message: {
+              role: "toolResult",
+              content: [{ type: "text", text: item.text }],
+              // Simulate OpenClaw persistence guard replacing oversized details.
+              details: { truncated: true, originalDetailsBytes: 12_000 },
+            },
+          },
+          {
+            agentId: "main",
+            sessionKey,
+            toolName: "skill_view",
+            toolCallId: item.id,
+          },
+        );
+      }
+
+      await handlers.onBeforeAgentFinalize(
+        { sessionId: "session-trunc-persist" },
+        { sessionId: "session-trunc-persist", sessionKey, agentId: "main" },
+      );
+
+      const state = defaultTracker.getTurnState(
+        "session-trunc-persist",
+        "turn-trunc-persist",
+      );
+      expect(state?.skillsUsed).toEqual([
+        {
+          name: "large-workflow",
+          path: "/catalog/large-workflow/SKILL.md",
+          description: "Large synthetic skill.",
+        },
+      ]);
+      const failCall = state?.toolCalls?.find(
+        (call) => call.toolCallId === "persist-fail",
+      );
+      expect(failCall?.success).toBe(false);
+      expect(failCall?.error).toBe(truncatedFailure.slice(0, 200));
+    });
+  });
 });

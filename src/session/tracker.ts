@@ -15,6 +15,16 @@ import {
   writeJsonAtomic,
 } from "../file-utils.js";
 import { sanitizePromptInput } from "../classification/conversation.js";
+import {
+  isCompletePrimitiveField,
+  scanTruncatedJsonObjectPrefix,
+} from "./truncated-json.js";
+
+const MIN_UNMARKED_TRUNCATED_SKILL_VIEW_CHARS = 1_000;
+
+export interface ExtractSkillInfoOptions {
+  resolveSkillPath?: (skillName: string) => string | undefined;
+}
 
 export const SESSION_RETENTION_MS = 14 * 24 * 60 * 60 * 1000;
 const MAX_COMPLETED_HISTORY = 16;
@@ -422,9 +432,10 @@ export function extractSkillInfo(
   toolName: string,
   toolParams: Record<string, unknown>,
   toolResult: unknown,
+  options?: ExtractSkillInfoOptions,
 ): SkillRecord | undefined {
   if (toolName === "skill_view") {
-    return extractSkillViewInfo(toolResult);
+    return extractSkillViewInfo(toolParams, toolResult, options);
   }
 
   if (toolName === "exec") {
@@ -438,47 +449,220 @@ export function extractSkillInfo(
   return extractSkillInfoFromMarkdown(filePath, toolResult);
 }
 
-function extractSkillViewInfo(toolResult: unknown): SkillRecord | undefined {
-  const text = typeof toolResult === "string" ? toolResult : null;
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function extractResultTextFromObject(value: unknown): string | null {
+  if (typeof value === "string") return value;
+  if (!isPlainRecord(value)) return null;
+  const content = value.content;
+  if (!Array.isArray(content)) return null;
+  const text = content
+    .map((block) => {
+      if (typeof block === "string") return block;
+      if (isPlainRecord(block) && typeof block.text === "string") {
+        return block.text;
+      }
+      return "";
+    })
+    .join("\n")
+    .trim();
+  return text || null;
+}
+
+function extractCompleteSkillViewRecord(
+  record: Record<string, unknown>,
+  expectedNameLower: string | undefined,
+): SkillRecord | undefined {
+  if (
+    record.review_inspection === true ||
+    record.file !== undefined ||
+    record.file_path !== undefined ||
+    record.error !== undefined ||
+    record.success !== true ||
+    typeof record.name !== "string" ||
+    !record.name.trim()
+  ) {
+    return;
+  }
+  if (
+    expectedNameLower &&
+    record.name.trim().toLowerCase() !== expectedNameLower
+  ) {
+    return;
+  }
+  if (typeof record.content !== "string" || !record.content.trim()) return;
+  const skillPath =
+    typeof record.path === "string" && record.path.trim()
+      ? record.path
+      : typeof record.skill_dir === "string" && record.skill_dir.trim()
+        ? path.join(record.skill_dir, "SKILL.md")
+        : undefined;
+  if (!skillPath) return;
+  return {
+    name: record.name,
+    path: skillPath,
+    description:
+      typeof record.description === "string" ? record.description : undefined,
+  };
+}
+
+function extractTruncatedSkillViewText(
+  text: string,
+  expectedNameLower: string | undefined,
+  options?: ExtractSkillInfoOptions,
+): SkillRecord | undefined {
+  const scanned = scanTruncatedJsonObjectPrefix(text);
+  if (!scanned || !scanned.truncated) return;
+  if (
+    !scanned.hadTruncationMarker &&
+    text.length < MIN_UNMARKED_TRUNCATED_SKILL_VIEW_CHARS
+  ) {
+    return;
+  }
+
+  const { fields } = scanned;
+  const reviewInspection = fields.get("review_inspection");
+  if (
+    reviewInspection !== undefined &&
+    !(
+      isCompletePrimitiveField(reviewInspection) &&
+      reviewInspection.value === false
+    )
+  ) {
+    return;
+  }
+  if (fields.has("relation_review")) return;
+
+  const fileField = fields.get("file");
+  if (
+    fileField !== undefined &&
+    !(isCompletePrimitiveField(fileField) && fileField.value === null)
+  ) {
+    return;
+  }
+  const filePathField = fields.get("file_path");
+  if (
+    filePathField !== undefined &&
+    !(isCompletePrimitiveField(filePathField) && filePathField.value === null)
+  ) {
+    return;
+  }
+  const errorField = fields.get("error");
+  if (
+    errorField !== undefined &&
+    !(isCompletePrimitiveField(errorField) && errorField.value === null)
+  ) {
+    return;
+  }
+
+  const successField = fields.get("success");
+  if (!isCompletePrimitiveField(successField) || successField.value !== true) {
+    return;
+  }
+
+  const nameField = fields.get("name");
+  if (
+    !isCompletePrimitiveField(nameField) ||
+    typeof nameField.value !== "string" ||
+    !nameField.value.trim()
+  ) {
+    return;
+  }
+  const name = nameField.value;
+  if (expectedNameLower && name.trim().toLowerCase() !== expectedNameLower) {
+    return;
+  }
+
+  const contentField = fields.get("content");
+  if (!contentField) return;
+  if (isCompletePrimitiveField(contentField)) {
+    if (typeof contentField.value !== "string" || !contentField.value.trim()) {
+      return;
+    }
+  } else if (
+    contentField.complete ||
+    contentField.kind !== "string" ||
+    !contentField.prefix.trim()
+  ) {
+    return;
+  }
+
+  const pathField = fields.get("path");
+  const skillDirField = fields.get("skill_dir");
+  const descriptionField = fields.get("description");
+  const resolvedPath =
+    isCompletePrimitiveField(pathField) &&
+    typeof pathField.value === "string" &&
+    pathField.value.trim()
+      ? pathField.value
+      : isCompletePrimitiveField(skillDirField) &&
+          typeof skillDirField.value === "string" &&
+          skillDirField.value.trim()
+        ? path.join(skillDirField.value, "SKILL.md")
+        : (options?.resolveSkillPath?.(name) ?? "");
+
+  return {
+    name,
+    path: resolvedPath,
+    description:
+      isCompletePrimitiveField(descriptionField) &&
+      typeof descriptionField.value === "string"
+        ? descriptionField.value
+        : undefined,
+  };
+}
+
+function extractSkillViewInfo(
+  toolParams: Record<string, unknown>,
+  toolResult: unknown,
+  options?: ExtractSkillInfoOptions,
+): SkillRecord | undefined {
+  if (
+    toolParams.review_inspection === true ||
+    toolParams.file_path !== undefined ||
+    toolParams.file !== undefined
+  ) {
+    return;
+  }
+  const expectedNameLower =
+    typeof toolParams.name === "string" && toolParams.name.trim()
+      ? toolParams.name.trim().toLowerCase()
+      : undefined;
+
+  if (isPlainRecord(toolResult)) {
+    if (toolResult.isError === true) return;
+    const details = toolResult.details;
+    if (isPlainRecord(details)) {
+      if (
+        details.isError === true ||
+        details.review_inspection === true ||
+        details.file !== undefined ||
+        details.file_path !== undefined ||
+        details.error !== undefined ||
+        details.success === false
+      ) {
+        return;
+      }
+      if ("success" in details) {
+        return extractCompleteSkillViewRecord(details, expectedNameLower);
+      }
+    }
+    if ("success" in toolResult) {
+      return extractCompleteSkillViewRecord(toolResult, expectedNameLower);
+    }
+  }
+
+  const text = extractResultTextFromObject(toolResult);
   if (text === null) return;
 
   try {
     const parsed = JSON.parse(text) as unknown;
-    if (!parsed || typeof parsed !== "object") return;
-    const result = parsed as {
-      review_inspection?: unknown;
-      file?: unknown;
-      success?: unknown;
-      name?: unknown;
-      path?: unknown;
-      skill_dir?: unknown;
-      content?: unknown;
-      description?: unknown;
-    };
-    if (
-      result.review_inspection === true ||
-      result.file !== undefined ||
-      result.success !== true ||
-      typeof result.name !== "string" ||
-      !result.name.trim()
-    )
-      return;
-    if (typeof result.content !== "string" || !result.content.trim()) return;
-    const skillPath =
-      typeof result.path === "string"
-        ? result.path
-        : typeof result.skill_dir === "string"
-          ? path.join(result.skill_dir, "SKILL.md")
-          : undefined;
-    if (!skillPath) return;
-    return {
-      name: result.name,
-      path: skillPath,
-      description:
-        typeof result.description === "string" ? result.description : undefined,
-    };
+    if (!isPlainRecord(parsed)) return;
+    return extractCompleteSkillViewRecord(parsed, expectedNameLower);
   } catch {
-    return;
+    return extractTruncatedSkillViewText(text, expectedNameLower, options);
   }
 }
 
@@ -539,13 +723,22 @@ function mergeUniqueSkills(
   existing: SkillRecord[] | undefined,
   additions: Iterable<SkillRecord | undefined>,
 ): SkillRecord[] | undefined {
-  const merged = existing ? [...existing] : [];
-  const seenNames = new Set(merged.map((skill) => skill.name));
+  const merged = existing ? existing.map((skill) => ({ ...skill })) : [];
+  const byName = new Map(merged.map((skill, index) => [skill.name, index]));
 
   for (const skill of additions) {
-    if (!skill || seenNames.has(skill.name)) continue;
-    seenNames.add(skill.name);
-    merged.push(skill);
+    if (!skill) continue;
+    const existingIndex = byName.get(skill.name);
+    if (existingIndex !== undefined) {
+      const current = merged[existingIndex];
+      if (!current.path && skill.path) current.path = skill.path;
+      if (!current.description && skill.description) {
+        current.description = skill.description;
+      }
+      continue;
+    }
+    byName.set(skill.name, merged.length);
+    merged.push({ ...skill });
   }
 
   return merged.length > 0 ? merged : undefined;
