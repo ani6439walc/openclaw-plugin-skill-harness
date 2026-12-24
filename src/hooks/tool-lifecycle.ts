@@ -1,6 +1,5 @@
 import { logger } from "../api.js";
 import { SessionTracker, extractSkillInfo } from "../session/index.js";
-import { extractToolText } from "../classification/index.js";
 import type {
   PendingToolCall,
   PluginHookAfterToolCallEvent,
@@ -13,7 +12,10 @@ import type {
   PluginHookToolResultPersistEvent,
 } from "./types.js";
 import { type TurnAssociation } from "./turn-associations.js";
-import { sanitizeToolParamsForReview } from "../session/tracker.js";
+import {
+  sanitizeToolParamsForReview,
+  type SkillRecord,
+} from "../session/tracker.js";
 import { ToolFallbackRegistry } from "./tool-fallback-registry.js";
 import {
   isToolResultError,
@@ -23,15 +25,35 @@ import {
 
 import type { createTurnResolver } from "./resolve-associated-turn.js";
 
+export type SkillPathResolver = (
+  agentId: string,
+  skillName: string,
+) => Promise<string | undefined>;
+
 export function createToolLifecycle(
   tracker: SessionTracker,
   resolveAssociatedTurn: ReturnType<typeof createTurnResolver>,
   toolFallbacks: ToolFallbackRegistry,
+  resolveSkillPath?: SkillPathResolver,
 ) {
   const pendingToolCalls = new Map<string, PendingToolCall>();
   const maxPendingToolCalls = 4096;
   const recordedToolCalls = new Map<string, string>();
   const maxRecordedToolCalls = 4096;
+
+  async function enrichSkillPath(
+    skill: SkillRecord | undefined,
+    agentId: string | undefined,
+  ): Promise<SkillRecord | undefined> {
+    if (!skill || skill.path || !resolveSkillPath || !agentId) return skill;
+    try {
+      const resolved = await resolveSkillPath(agentId, skill.name);
+      return resolved ? { ...skill, path: resolved } : skill;
+    } catch {
+      return skill;
+    }
+  }
+
   function rememberToolCall(key: string, sessionId: string): void {
     recordedToolCalls.set(key, sessionId);
     if (recordedToolCalls.size > maxRecordedToolCalls) {
@@ -71,11 +93,19 @@ export function createToolLifecycle(
       isToolResultError(event.result, event.toolName);
     const output = event.error ?? event.result ?? "";
     const outputStr =
-      typeof output === "string" ? output : extractToolText(output);
+      typeof output === "string" ? output : resolveToolResultText(output);
     const truncatedOutput = outputStr.slice(0, 200);
-    const skillUsed = failed
+    const extractedSkill = failed
       ? undefined
-      : extractSkillInfo(event.toolName, event.params, outputStr);
+      : extractSkillInfo(
+          event.toolName,
+          event.params,
+          event.toolName === "skill_view" ? event.result : outputStr,
+        );
+    const skillUsed = await enrichSkillPath(
+      extractedSkill,
+      ctx.agentId ?? tracker.getAgentId?.(association.sessionId),
+    );
 
     const merged = await tracker.mergeTurnAndPersist({
       sessionId: association.sessionId,
@@ -155,7 +185,11 @@ export function createToolLifecycle(
     const params = pending?.params ?? {};
     const skillUsed = failed
       ? undefined
-      : extractSkillInfo(toolName, params, outputStr);
+      : extractSkillInfo(
+          toolName,
+          params,
+          toolName === "skill_view" ? event.message : outputStr,
+        );
     const staged = toolFallbacks.stage(toolCallKey, {
       association: pending.association,
       skillUsed,
@@ -188,7 +222,7 @@ export function createToolLifecycle(
       sessionId: event.sessionId ?? ctx.sessionId,
       sessionKey: ctx.sessionKey,
     });
-    if (association) await flushToolFallbacks(association);
+    if (association) await flushToolFallbacks(association, ctx.agentId);
   }
 
   function rememberFlushedToolCall(
@@ -200,10 +234,32 @@ export function createToolLifecycle(
     rememberToolCall(toolCallId, sessionId);
   }
 
+  async function resolveStagedEntries(
+    association: TurnAssociation,
+    agentId?: string,
+  ) {
+    const entries = toolFallbacks.listForAssociation(association);
+    const resolvedAgentId =
+      agentId ?? tracker.getAgentId?.(association.sessionId);
+    return Promise.all(
+      entries.map(async ([toolCallId, entry]) => {
+        const skillUsed = await enrichSkillPath(
+          entry.skillUsed,
+          resolvedAgentId,
+        );
+        return [
+          toolCallId,
+          skillUsed === entry.skillUsed ? entry : { ...entry, skillUsed },
+        ] as const;
+      }),
+    );
+  }
+
   async function flushToolFallbacks(
     association: TurnAssociation,
+    agentId?: string,
   ): Promise<void> {
-    const entries = toolFallbacks.listForAssociation(association);
+    const entries = await resolveStagedEntries(association, agentId);
     if (!entries.length) {
       await tracker.checkpointToolData?.(association.sessionId);
       return;
@@ -250,6 +306,7 @@ export function createToolLifecycle(
     onToolResultPersist,
     onBeforeAgentFinalize,
     flushToolFallbacks,
+    resolveStagedEntries,
     rememberFlushedToolCall,
     removeSession,
   };

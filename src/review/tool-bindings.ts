@@ -227,9 +227,9 @@ function createReviewToolCapability(params: ReviewToolRunParams) {
             assertActive();
             return {
               success: true,
+              review_inspection: true,
               name: skill.name,
               content: skill.content,
-              review_inspection: true,
               relation_review: {
                 eligible: true,
                 skill_id: skill.identity.id,
@@ -259,8 +259,8 @@ function createReviewToolCapability(params: ReviewToolRunParams) {
           };
         }
         return {
-          ...result,
           review_inspection: true,
+          ...result,
           relation_review: { eligible: false, reason },
         };
       });

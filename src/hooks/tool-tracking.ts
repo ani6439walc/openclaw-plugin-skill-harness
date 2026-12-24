@@ -1,10 +1,22 @@
 import { extractToolText } from "../classification/index.js";
+import {
+  isCompletePrimitiveField,
+  scanTruncatedJsonObjectPrefix,
+} from "../session/truncated-json.js";
 
 const STRUCTURED_RESULT_TOOL_NAMES = new Set([
   "skill_list",
   "skill_search",
   "skill_view",
 ]);
+
+function hasNonEmptyErrorValue(record: Record<string, unknown>): boolean {
+  return (
+    record.success !== true &&
+    typeof record.error === "string" &&
+    record.error.trim().length > 0
+  );
+}
 
 export function resolveToolCallKey(params: {
   toolCallId?: string;
@@ -16,7 +28,8 @@ export function resolveToolCallKey(params: {
 }
 
 export function resolveToolResultText(message: unknown): string {
-  if (typeof message === "object" && message !== null) {
+  if (message === undefined || message === null) return "";
+  if (typeof message === "object") {
     const content = (message as { content?: unknown }).content;
     if (Array.isArray(content)) {
       const text = content
@@ -33,7 +46,8 @@ export function resolveToolResultText(message: unknown): string {
       if (text) return text;
     }
   }
-  return extractToolText(message);
+  const text = extractToolText(message);
+  return typeof text === "string" ? text : "";
 }
 
 export function isToolResultError(
@@ -51,15 +65,54 @@ export function isToolResultError(
 
   if (!toolName || !STRUCTURED_RESULT_TOOL_NAMES.has(toolName)) return false;
 
+  if (typeof message === "object" && message !== null) {
+    const details = (message as { details?: unknown }).details;
+    if (
+      typeof details === "object" &&
+      details !== null &&
+      !Array.isArray(details)
+    ) {
+      const detailsRecord = details as Record<string, unknown>;
+      if (
+        detailsRecord.isError === true ||
+        detailsRecord.success === false ||
+        hasNonEmptyErrorValue(detailsRecord)
+      ) {
+        return true;
+      }
+    }
+  }
+
   const output = resolveToolResultText(message);
+  if (!output) return false;
   try {
     const parsed = JSON.parse(output) as unknown;
-    return (
-      typeof parsed === "object" &&
-      parsed !== null &&
-      (parsed as { success?: unknown }).success === false
-    );
+    if (
+      typeof parsed !== "object" ||
+      parsed === null ||
+      Array.isArray(parsed)
+    ) {
+      return false;
+    }
+    const record = parsed as Record<string, unknown>;
+    return record.success === false || hasNonEmptyErrorValue(record);
   } catch {
-    return false;
+    const prefix = scanTruncatedJsonObjectPrefix(output);
+    if (!prefix) return false;
+    const success = prefix.fields.get("success");
+    if (isCompletePrimitiveField(success)) {
+      if (success.value === false) return true;
+      if (success.value === true) return false;
+    }
+    const error = prefix.fields.get("error");
+    if (!error) return false;
+    if (isCompletePrimitiveField(error)) {
+      return typeof error.value === "string" && error.value.trim().length > 0;
+    }
+    return (
+      !error.complete &&
+      error.kind === "string" &&
+      error.prefix.trim().length > 0
+    );
   }
 }

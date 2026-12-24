@@ -1672,6 +1672,16 @@ describe("registerSkillTools", () => {
         reason: "relation-review-unavailable",
       },
     });
+    const reviewRaw = await reviewTools
+      .get("skill_view")!
+      .execute("call-review-order", {
+        name: "writer",
+      });
+    const reviewText = reviewRaw.content[0].text;
+    expect(reviewText.indexOf('"review_inspection"')).toBeGreaterThan(-1);
+    expect(reviewText.indexOf('"review_inspection"')).toBeLessThan(
+      reviewText.indexOf('"content"'),
+    );
     expect(recordUsed).not.toHaveBeenCalled();
     await run.close();
     await expect(
@@ -1716,6 +1726,19 @@ describe("registerSkillTools", () => {
     await expect(
       runTool(tools.get("skill_view"), { name: "writer" }),
     ).resolves.toMatchObject({ success: true });
+
+    const normalRaw = await tools.get("skill_view")!.execute("call-order", {
+      name: "writer",
+    });
+    const normalText = normalRaw.content[0].text;
+    expect(normalText.indexOf('"path"')).toBeGreaterThan(-1);
+    expect(normalText.indexOf('"skill_dir"')).toBeGreaterThan(-1);
+    expect(normalText.indexOf('"path"')).toBeLessThan(
+      normalText.indexOf('"content"'),
+    );
+    expect(normalText.indexOf('"skill_dir"')).toBeLessThan(
+      normalText.indexOf('"content"'),
+    );
 
     fs.rmSync(tmp, { recursive: true, force: true });
   });
