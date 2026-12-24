@@ -453,4 +453,28 @@ describe("skill index garbage collection", () => {
     now += SKILL_INDEX_GC_GRACE_MS;
     expect((await coordinator.collect()).removedIndexes).toEqual([a]);
   });
+
+  it("blocks deletion during non-renewing donor pin without clearing orphanSince grace", async () => {
+    const target = index();
+    const coordinator = gc();
+    // Mark as orphan at t = now.
+    expect((await coordinator.collect()).removedIndexes).toEqual([]);
+    now += SKILL_INDEX_GC_GRACE_MS - 10;
+
+    // Acquire temporary donor pin with markReferenced: false.
+    const release = await coordinator.acquire(a, false, {
+      markReferenced: false,
+    });
+    expect(release).toBeTypeOf("function");
+
+    // Advance past grace while donor pin is held: deletion must be blocked.
+    now += 20;
+    expect((await coordinator.collect()).removedIndexes).toEqual([]);
+    expect(fs.existsSync(target)).toBe(true);
+
+    // Releasing the non-renewing donor pin allows immediate collection without resetting grace.
+    release!();
+    expect((await coordinator.collect()).removedIndexes).toEqual([a]);
+    expect(fs.existsSync(target)).toBe(false);
+  });
 });

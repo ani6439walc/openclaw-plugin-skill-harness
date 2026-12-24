@@ -17,9 +17,19 @@ const WORKER_ENV_KEYS = [
   "QMD_SQLITE_BUSY_TIMEOUT",
 ];
 
+export interface VectorSeedSpec {
+  sourceDbPaths: string[];
+  embedding: {
+    baseUrl: string;
+    model: string;
+    dimension?: number;
+  };
+}
+
 interface IndexUpdate {
   dbPath: string;
   collections: CollectionConfig["collections"];
+  vectorSeed?: VectorSeedSpec;
 }
 
 export type IndexWork =

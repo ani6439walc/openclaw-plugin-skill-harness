@@ -1,5 +1,6 @@
 import { listConfinedFiles, resolveConfinedFile } from "../skills/paths.js";
 import { createHash, randomUUID } from "node:crypto";
+import { addAbortListener } from "node:events";
 import { promises as fs } from "node:fs";
 import type { Dirent } from "node:fs";
 import path from "node:path";
@@ -27,6 +28,10 @@ import { weightedReciprocalRankFusion } from "./rrf.js";
 import { createSkillIndexGc } from "./skill-index-gc.js";
 import { updateIndexInWorker } from "./index-update.js";
 import {
+  prepareEmbeddingTitleProvenance,
+  recordEmbeddingTitleProvenance,
+} from "./vector-seed.js";
+import {
   catalogSignature,
   skillsForCatalog,
   snapshotSkillSegment,
@@ -45,6 +50,7 @@ const INITIAL_RETRY_DELAY_MS = 5_000;
 const MAX_RETRY_DELAY_MS = 60_000;
 const DEFAULT_CANDIDATE_LIMIT = 40;
 const MAX_EVIDENCE_PER_SKILL = 3;
+const MAX_SEED_SOURCES = 8;
 const BUILD_LOCK_BUSY = "BUILD_LOCK_BUSY";
 const CATALOG_BUSY = "CATALOG_BUSY";
 type RefreshPhase =
@@ -550,10 +556,14 @@ type SharedIndexState = {
   agentIds: Set<string>;
   skillsByAgent: Map<string, readonly SnapshotSkill[]>;
   publishedSkills: Map<string, readonly SnapshotSkill[]>;
+  seedFingerprints: Set<string>;
   rejectedCatalog?: true;
   revision: number;
+  /** Set when an unchanged-metadata schedule arrives mid-refresh so one freshness recheck runs after a successful pass. */
+  recheckAfterRefresh: boolean;
   refreshSignature?: string;
   refreshedConnection?: string;
+  pendingLexicalConnection?: string;
   publishedConnection?: string;
   usable: boolean;
 };
@@ -647,7 +657,9 @@ export function createSkillQmdIndex(params: {
       agentIds: new Set(),
       skillsByAgent: new Map(),
       publishedSkills: new Map(),
+      seedFingerprints: new Set(),
       revision: 0,
+      recheckAfterRefresh: false,
       usable: false,
       activeOperations: 0,
     };
@@ -1338,7 +1350,7 @@ export function createSkillQmdIndex(params: {
         !agent ||
         !skills ||
         agent.expectedFingerprint !== state.fingerprint ||
-        agent.requestedSkills !== skills
+        !sameSnapshotSkills(agent.requestedSkills, skills)
       )
         continue;
       const names = new Set(skills.map(({ name }) => name));
@@ -1350,7 +1362,7 @@ export function createSkillQmdIndex(params: {
         continue;
       const isCurrent = () =>
         !admissionStopped &&
-        agent.requestedSkills === skills &&
+        sameSnapshotSkills(agent.requestedSkills, skills) &&
         agent.expectedFingerprint === state.fingerprint;
       const written = await writeAgentMapping(
         agentId,
@@ -1373,8 +1385,105 @@ export function createSkillQmdIndex(params: {
     }
   }
 
-  async function refreshIndex(state: SharedIndexState): Promise<void> {
-    if (admissionStopped) return;
+  function sameSnapshotSkills(
+    left: readonly SnapshotSkill[] | undefined,
+    right: readonly SnapshotSkill[] | undefined,
+  ): boolean {
+    if (!left || !right || left.length !== right.length) return false;
+    for (let i = 0; i < left.length; i += 1) {
+      const a = left[i]!;
+      const b = right[i]!;
+      if (
+        a.name !== b.name ||
+        a.description !== b.description ||
+        a.location !== b.location ||
+        a.realLocation !== b.realLocation ||
+        a.realDirectory !== b.realDirectory
+      ) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  async function acquireSeedSources(
+    targetFingerprint: string,
+    preferred: ReadonlySet<string>,
+  ): Promise<{ paths: string[]; releaseAll: () => void }> {
+    const ordered: string[] = [];
+    const seen = new Set<string>([targetFingerprint]);
+    const pushCandidate = (fp: string) => {
+      if (seen.has(fp) || !/^[a-f0-9]{64}$/u.test(fp)) return;
+      seen.add(fp);
+      ordered.push(fp);
+    };
+    for (const fp of preferred) pushCandidate(fp);
+    // Prefer already-ready in-memory indexes before partially built ones.
+    for (const candidate of indexes.values()) {
+      if (candidate.status === "ready" && candidate.refreshSignature) {
+        pushCandidate(candidate.fingerprint);
+      }
+    }
+    for (const candidate of indexes.values()) {
+      if (candidate.usable) pushCandidate(candidate.fingerprint);
+    }
+    if (ordered.length < MAX_SEED_SOURCES) {
+      try {
+        const entries = await fs.readdir(indexesRoot, { withFileTypes: true });
+        const diskCandidates: Array<{ fp: string; mtimeMs: number }> = [];
+        for (const entry of entries) {
+          if (!entry.isDirectory() || seen.has(entry.name)) continue;
+          if (!/^[a-f0-9]{64}$/u.test(entry.name)) continue;
+          const dbPath = path.join(
+            indexesRoot,
+            entry.name,
+            "skill-search.sqlite",
+          );
+          try {
+            const st = await fs.stat(dbPath);
+            if (st.isFile() && st.size > 0) {
+              diskCandidates.push({ fp: entry.name, mtimeMs: st.mtimeMs });
+            }
+          } catch {
+            // Skip incomplete or absent index directories.
+          }
+        }
+        diskCandidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
+        for (const item of diskCandidates) {
+          if (ordered.length >= MAX_SEED_SOURCES) break;
+          pushCandidate(item.fp);
+        }
+      } catch {
+        // Ignore unreadable indexesRoot; seeding is best-effort.
+      }
+    }
+
+    const paths: string[] = [];
+    const releases: Array<() => void> = [];
+    for (const fp of ordered.slice(0, MAX_SEED_SOURCES)) {
+      if (admissionStopped) break;
+      // Temporary donor pin: blocks GC deletion while reading without clearing orphanSince.
+      const release = await gc.acquire(fp, false, { markReferenced: false });
+      if (!release) continue;
+      releases.push(release);
+      paths.push(path.join(indexesRoot, fp, "skill-search.sqlite"));
+    }
+    return {
+      paths,
+      releaseAll: () => {
+        for (const release of releases.splice(0)) {
+          try {
+            release();
+          } catch {
+            // Best-effort lease release.
+          }
+        }
+      },
+    };
+  }
+
+  async function refreshIndex(state: SharedIndexState): Promise<boolean> {
+    if (admissionStopped) return true;
     clearRetryTimer(state);
     if (!state.store) state.status = "building";
     if (!(await pinState(state, true))) {
@@ -1386,9 +1495,10 @@ export function createSkillQmdIndex(params: {
           }),
           "lifetime-pin",
         );
-      return;
+      return false;
     }
     let phase: RefreshPhase = "build-lock";
+    let failed = false;
     const locked = await withFileLock(
       state.root,
       async () => {
@@ -1454,26 +1564,43 @@ export function createSkillQmdIndex(params: {
             state.refreshSignature = signature;
             state.publishedConnection = publicSignature;
             state.refreshedConnection = connection;
+            state.seedFingerprints.clear();
             await bindAgents(state, snapshotAgents);
             state.status = "ready";
             return true;
           }
           if (admissionStopped) return true;
-          // Claim the sources before touching docs so a failed update cannot
-          // make the same fingerprint available to a conflicting writer.
-          writeSnapshotMetadata(state.root, {
-            signature,
-            connection: publicSignature,
-            ready: false,
-            lexicalReady: false,
-            agents: persistedAgents,
-          });
-          state.publishedSkills = snapshotAgents;
-          await writeSkillSnapshot({
-            docsRoot: state.docsRoot,
-            skills,
-          });
-          if (admissionStopped) return true;
+          const samePendingConnection = state.pendingLexicalConnection
+            ? state.pendingLexicalConnection === publicSignature
+            : metadata?.connection === publicSignature;
+          const embedOnlyResume =
+            !params.createStore &&
+            state.usable &&
+            samePendingConnection &&
+            metadata?.ready === false &&
+            metadata.lexicalReady === true &&
+            metadata.signature === signature &&
+            !state.forceEmbeddingRebuild &&
+            !nativeVectorMigrationNeeded(state);
+          if (!embedOnlyResume) {
+            // Claim the sources before touching docs so a failed update cannot
+            // make the same fingerprint available to a conflicting writer.
+            writeSnapshotMetadata(state.root, {
+              signature,
+              connection: publicSignature,
+              ready: false,
+              lexicalReady: false,
+              agents: persistedAgents,
+            });
+            state.publishedSkills = snapshotAgents;
+            await writeSkillSnapshot({
+              docsRoot: state.docsRoot,
+              skills,
+            });
+            if (admissionStopped) return true;
+          } else {
+            state.publishedSkills = snapshotAgents;
+          }
           phase = "store-open";
           const lease = params.createStore
             ? await acquireStore(state)
@@ -1488,31 +1615,74 @@ export function createSkillQmdIndex(params: {
           let writer: QMDStore | undefined;
           try {
             if (admissionStopped) return true;
-            phase = "update";
-            if (lease) {
-              // Injected stores own their update behavior and may not be file-backed.
-              await lease.store.update();
-            } else {
-              try {
-                await updateIndexInWorker(
-                  {
-                    dbPath: state.databasePath,
-                    collections: skillSnapshotCollections(state.docsRoot),
-                  },
-                  { shutdownSignal: refreshSignal },
-                );
-              } catch (error) {
-                state.usable = false;
-                throw error;
-              } finally {
-                // QMD clears process-local caches and fences in-flight fills.
-                state.store?.internal.clearCache();
+            let lexicalGeneration =
+              embedOnlyResume && metadata?.lexicalGeneration
+                ? metadata.lexicalGeneration
+                : randomUUID();
+            if (!embedOnlyResume) {
+              phase = "update";
+              if (lease) {
+                // Injected stores own their update behavior and may not be file-backed.
+                await lease.store.update();
+              } else {
+                const seedSources =
+                  !state.forceEmbeddingRebuild &&
+                  !metadata?.ready &&
+                  settings.models.embed_api_url &&
+                  settings.models.embed_api_model
+                    ? await acquireSeedSources(
+                        state.fingerprint,
+                        state.seedFingerprints,
+                      )
+                    : { paths: [], releaseAll: () => undefined };
+                try {
+                  if (admissionStopped) return true;
+                  await updateIndexInWorker(
+                    {
+                      dbPath: state.databasePath,
+                      collections: skillSnapshotCollections(state.docsRoot),
+                      ...(seedSources.paths.length > 0 &&
+                      settings.models.embed_api_url &&
+                      settings.models.embed_api_model
+                        ? {
+                            vectorSeed: {
+                              sourceDbPaths: seedSources.paths,
+                              embedding: {
+                                baseUrl: settings.models.embed_api_url,
+                                model: settings.models.embed_api_model,
+                                ...(settings.models.embed_dimension !==
+                                undefined
+                                  ? {
+                                      dimension:
+                                        settings.models.embed_dimension,
+                                    }
+                                  : {}),
+                              },
+                            },
+                          }
+                        : {}),
+                    },
+                    { shutdownSignal: refreshSignal },
+                  );
+                } catch (error) {
+                  state.usable = false;
+                  state.pendingLexicalConnection = undefined;
+                  throw error;
+                } finally {
+                  seedSources.releaseAll();
+                  // QMD clears process-local caches and fences in-flight fills.
+                  state.store?.internal.clearCache();
+                }
               }
-            }
-            if (admissionStopped) return true;
-            if (!lease && settings.signature !== storeConnection().signature) {
-              state.revision++;
-              return true;
+              if (admissionStopped) return true;
+              if (
+                !lease &&
+                settings.signature !== storeConnection().signature
+              ) {
+                state.revision++;
+                return true;
+              }
+              lexicalGeneration = randomUUID();
             }
             phase = "store-open";
             const store =
@@ -1520,23 +1690,59 @@ export function createSkillQmdIndex(params: {
               (writer = await openConfiguredStore(state, settings));
             if (admissionStopped) return true;
             phase = "mapping";
-            const lexicalGeneration = randomUUID();
-            writeSnapshotMetadata(state.root, {
-              signature,
-              connection: publicSignature,
-              ready: false,
-              lexicalReady: true,
-              lexicalGeneration,
-              agents: persistedAgents,
-            });
+            if (!embedOnlyResume) {
+              writeSnapshotMetadata(state.root, {
+                signature,
+                connection: publicSignature,
+                ready: false,
+                lexicalReady: true,
+                lexicalGeneration,
+                agents: persistedAgents,
+              });
+              state.pendingLexicalConnection = publicSignature;
+            }
             state.usable = true;
             await bindAgents(state, snapshotAgents);
             state.status = "ready";
             if (admissionStopped) return true;
             phase = "embed";
-            const embedResult = await store.embed(
-              state.forceEmbeddingRebuild ? { force: true } : undefined,
-            );
+            // Record exact embed-time title provenance for newly embedded
+            // hashes so future incremental seeding never reuses a stale title
+            // across in-place edits of duplicate-content files.
+            const titlePlan = !lease
+              ? prepareEmbeddingTitleProvenance(store, {
+                  force: state.forceEmbeddingRebuild,
+                })
+              : undefined;
+            // Closing the writer aborts QMD's internal provider closeController
+            // so in-flight HTTP embedding requests interrupt on shutdown/disposal.
+            const embedAbortListener =
+              writer &&
+              addAbortListener(refreshSignal, () => {
+                void writer?.close().catch(() => undefined);
+              });
+            let embedResult: Awaited<ReturnType<QMDStore["embed"]>>;
+            let embedThrew = false;
+            try {
+              embedResult = await store.embed(
+                state.forceEmbeddingRebuild ? { force: true } : undefined,
+              );
+            } catch (error) {
+              embedThrew = true;
+              throw error;
+            } finally {
+              embedAbortListener?.[Symbol.dispose]();
+              if (titlePlan && !admissionStopped && !refreshSignal.aborted) {
+                try {
+                  recordEmbeddingTitleProvenance(store, titlePlan, {
+                    threw: embedThrew,
+                  });
+                } catch {
+                  // Fail-closed: omitting provenance only declines future reuse.
+                }
+              }
+            }
+            if (admissionStopped) return true;
             state.forceEmbeddingRebuild = false;
             phase = "status";
             const status = await store.getStatus();
@@ -1547,6 +1753,7 @@ export function createSkillQmdIndex(params: {
             }
             state.needsEmbedding = status.needsEmbedding;
             if (embedResult.errors > 0 || status.needsEmbedding > 0) {
+              failed = true;
               recordRefreshProblem(
                 state,
                 Object.assign(new Error("qmd skill embedding incomplete"), {
@@ -1567,6 +1774,8 @@ export function createSkillQmdIndex(params: {
               state.refreshSignature = signature;
               state.publishedConnection = publicSignature;
               state.refreshedConnection = connection;
+              state.pendingLexicalConnection = undefined;
+              state.seedFingerprints.clear();
               resetRetryState(state);
             }
             state.status = "ready";
@@ -1575,7 +1784,10 @@ export function createSkillQmdIndex(params: {
             await writer?.close();
           }
         } catch (error) {
-          if (!admissionStopped) recordRefreshProblem(state, error, phase);
+          if (!admissionStopped) {
+            failed = true;
+            recordRefreshProblem(state, error, phase);
+          }
         }
         return true;
       },
@@ -1584,6 +1796,7 @@ export function createSkillQmdIndex(params: {
       if (!refreshSignal.aborted || error !== refreshSignal.reason) throw error;
     });
     if (locked === undefined && !admissionStopped) {
+      failed = true;
       recordRefreshProblem(
         state,
         Object.assign(new Error("skill index refresh lock is busy"), {
@@ -1592,6 +1805,7 @@ export function createSkillQmdIndex(params: {
         "build-lock",
       );
     }
+    return !failed;
   }
 
   async function reuseSnapshot(state: SharedIndexState): Promise<boolean> {
@@ -1621,16 +1835,18 @@ export function createSkillQmdIndex(params: {
       let revision: number;
       do {
         revision = state.revision;
+        state.recheckAfterRefresh = false;
         try {
           if (await reuseSnapshot(state)) continue;
         } catch {
           // Recheck under the build lock and keep refresh error handling centralized.
         }
-        await refreshIndex(state);
+        const completed = await refreshIndex(state);
+        if (!completed) break;
       } while (
         !admissionStopped &&
         state.agentIds.size &&
-        revision !== state.revision
+        (revision !== state.revision || state.recheckAfterRefresh)
       );
     });
     state.refreshing = refreshing;
@@ -1669,20 +1885,40 @@ export function createSkillQmdIndex(params: {
         const previous =
           agent.expectedFingerprint && indexes.get(agent.expectedFingerprint);
         if (previous && previous !== state) {
+          state.seedFingerprints.add(previous.fingerprint);
           previous.agentIds.delete(agentId);
           previous.skillsByAgent.delete(agentId);
           previous.revision++;
           void retireIdleStore(previous);
         }
-        if (agent.fingerprint !== state.fingerprint) {
+        if (agent.fingerprint && agent.fingerprint !== state.fingerprint) {
+          state.seedFingerprints.add(agent.fingerprint);
           agent.fingerprint = undefined;
           agent.allowedSkillNames.clear();
         }
+        const existingSkills = state.skillsByAgent.get(agentId);
+        const alreadyMember = state.agentIds.has(agentId);
+        const unchangedSkills = sameSnapshotSkills(
+          existingSkills,
+          requestedSkills,
+        );
+        const canonicalSkills =
+          alreadyMember && unchangedSkills && existingSkills
+            ? existingSkills
+            : requestedSkills;
         agent.expectedFingerprint = state.fingerprint;
-        agent.requestedSkills = requestedSkills;
+        agent.requestedSkills = canonicalSkills;
         referenceStore(state, agentId);
-        state.skillsByAgent.set(agentId, requestedSkills);
-        state.revision++;
+        state.skillsByAgent.set(agentId, canonicalSkills);
+        // Avoid bumping revision for unchanged periodic refreshes while a build
+        // is already in flight, so startRefresh does not loop redundantly, while
+        // coalescing a single post-success freshness check so in-flight body or
+        // reference edits are never dropped even with periodic polling disabled.
+        if (!alreadyMember || !unchangedSkills || !state.refreshing) {
+          state.revision++;
+        } else {
+          state.recheckAfterRefresh = true;
+        }
         return state;
       });
       schedulingWork = selected.catch(() => undefined);
@@ -1692,7 +1928,10 @@ export function createSkillQmdIndex(params: {
         armRetry(state);
         return;
       }
-      await startRefresh(state);
+      // Do not await startRefresh inside scheduleLocked's background call:
+      // startRefresh already owns its own background context and close() drains
+      // state.refreshing directly, preventing repeated ticks from stacking refs.
+      void startRefresh(state);
     });
     agent.scheduling = scheduling;
     agent.recoveryFingerprint = recoveryFingerprint;
