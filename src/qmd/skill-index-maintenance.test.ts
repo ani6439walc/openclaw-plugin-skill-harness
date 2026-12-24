@@ -126,6 +126,30 @@ describe("skill index maintenance lifecycle", () => {
     ).toEqual(sentinels.map(() => "fixture state"));
   });
 
+  it("collects a superseded snapshot within the grace period when recent orphans fill retention", async () => {
+    const { index } = fixture();
+    await build(index);
+    const original = await indexPath();
+    const skillPath = path.join(root, "SKILL.md");
+    await fs.writeFile(skillPath, "# New skill\n");
+    index.schedule("main", {
+      skills: [{ name: "new", description: "New skill", location: skillPath }],
+    });
+    await vi.waitFor(async () => expect(await indexPath()).not.toBe(original));
+    await index.maintenance!();
+    expect(await exists(original)).toBe(true);
+    now++;
+    const current = await indexPath();
+    const newer = Array.from({ length: 8 }, (_, n) =>
+      path.join(path.dirname(current), n.toString(16).padStart(64, "0")),
+    );
+    await Promise.all(newer.map((dir) => fs.mkdir(dir)));
+    await index.maintenance!();
+    expect(await exists(original)).toBe(false);
+    expect(await exists(current)).toBe(true);
+    expect(await Promise.all(newer.map(exists))).toEqual(Array(8).fill(true));
+  });
+
   it("does not alias internal metadata when agent IDs contain dots", async () => {
     const { index } = fixture();
     await build(index);

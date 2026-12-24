@@ -11,6 +11,7 @@ import {
 } from "../file-utils.js";
 
 export const SKILL_INDEX_GC_GRACE_MS = 24 * 60 * 60 * 1000;
+const MAX_RETAINED_ORPHAN_INDEXES = 8;
 const fingerprintPattern = /^[a-f0-9]{64}$/u;
 type CatalogOperation =
   | "catalog"
@@ -360,25 +361,35 @@ export function createSkillIndexGc(params: {
           const referenced = new Set(
             refs.map((mapping) => mapping.fingerprint),
           );
-          const candidates = fs
-            .readdirSync(indexesRoot)
-            .filter(
-              (name) =>
-                fingerprintPattern.test(name) &&
-                directory(path.join(indexesRoot, name)),
-            );
+          const candidates = new Set(
+            fs
+              .readdirSync(indexesRoot)
+              .filter(
+                (name) =>
+                  fingerprintPattern.test(name) &&
+                  !referenced.has(name) &&
+                  directory(path.join(indexesRoot, name)),
+              ),
+          );
           for (const name of Object.keys(state.orphanSince)) {
-            if (referenced.has(name) || !candidates.includes(name))
-              delete state.orphanSince[name];
+            if (!candidates.has(name)) delete state.orphanSince[name];
           }
-          for (const fingerprint of candidates) {
-            if (referenced.has(fingerprint)) continue;
-            const since = Object.hasOwn(state.orphanSince, fingerprint)
-              ? state.orphanSince[fingerprint]!
-              : now;
-            state.orphanSince[fingerprint] = since;
+          const orphans = Array.from(candidates, (fingerprint) => {
+            const since = state.orphanSince[fingerprint];
+            state.orphanSince[fingerprint] = since ?? now;
+            return { fingerprint, since };
+          }).sort(
+            (a, b) =>
+              (b.since ?? now) - (a.since ?? now) ||
+              a.fingerprint.localeCompare(b.fingerprint),
+          );
+          for (const [rank, { fingerprint, since }] of orphans.entries()) {
+            // Observe each orphan once before collecting it. Catalog churn can
+            // outpace the grace period, so keep only the newest eight within it.
             if (
-              now - since < SKILL_INDEX_GC_GRACE_MS ||
+              since === undefined ||
+              (rank < MAX_RETAINED_ORPHAN_INDEXES &&
+                now - since < SKILL_INDEX_GC_GRACE_MS) ||
               !(await unused(fingerprint))
             )
               continue;
@@ -394,7 +405,7 @@ export function createSkillIndexGc(params: {
                 !directory(root)
               )
                 continue;
-              fs.rmSync(root, { recursive: true });
+              await fs.promises.rm(root, { recursive: true });
               try {
                 fs.rmdirSync(path.join(leasesRoot, fingerprint));
               } catch {
