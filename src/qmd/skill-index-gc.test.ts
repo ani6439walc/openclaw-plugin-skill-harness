@@ -179,6 +179,68 @@ describe("skill index garbage collection", () => {
     expect((await gc().collect()).removedIndexes).toEqual([a]);
     expect(fs.existsSync(target)).toBe(false);
   });
+  it("bounds retained orphans within the grace period after repeated catalog changes", async () => {
+    const active = Array.from({ length: 5 }, (_, n) =>
+      (n + 1).toString(16).padStart(64, "0"),
+    );
+    const superseded = Array.from({ length: 30 }, (_, n) =>
+      (30 - n + 100).toString(16).padStart(64, "0"),
+    );
+    const coordinator = gc();
+    for (const [n, id] of active.entries()) {
+      index(id);
+      mapping(`agent-${n}`, id);
+    }
+    for (const [n, id] of superseded.entries()) {
+      index(id);
+      if (n % 5 === 4) {
+        await coordinator.collect();
+        now += 1_000;
+      }
+    }
+    // A restart reuses the persisted observation order and ignores referenced indexes.
+    await gc().collect();
+    const remaining = fs.readdirSync(path.join(root, "indexes"));
+    expect(remaining).toHaveLength(13);
+    expect(remaining).toEqual(expect.arrayContaining(active));
+    expect(remaining).toEqual(expect.arrayContaining(superseded.slice(-5)));
+    expect(remaining).not.toContain(superseded[0]);
+  });
+
+  it("preserves old overflow indexes held by a donor lease, build lock, or restored mapping", async () => {
+    const building = b;
+    const restored = "c".repeat(64);
+    index(a);
+    const build = new FileLock(index(building));
+    index(restored);
+    const coordinator = gc();
+    await coordinator.collect();
+    now++;
+    const releaseDonor = await gc().acquire(a, false, {
+      markReferenced: false,
+    });
+    expect(releaseDonor).toBeTypeOf("function");
+    expect(await build.acquire()).toBe(true);
+    await coordinator.withCatalog(async () => {
+      mapping("other-agent", restored);
+      coordinator.markReferenced(restored);
+    });
+    for (let n = 0; n < 8; n++) index(n.toString(16).padStart(64, "0"));
+    try {
+      expect((await coordinator.collect()).removedIndexes).toEqual([]);
+      expect(
+        fs
+          .readdirSync(path.join(root, "indexes"))
+          .filter((name) => name.length === 64),
+      ).toHaveLength(11);
+    } finally {
+      releaseDonor!();
+      build.release();
+    }
+    expect((await coordinator.collect()).removedIndexes.sort()).toEqual([a, b]);
+    expect(fs.existsSync(path.join(root, "indexes", restored))).toBe(true);
+  });
+
   it("clears orphan age on restored references and preserves shared references", async () => {
     index();
     await gc().collect();
