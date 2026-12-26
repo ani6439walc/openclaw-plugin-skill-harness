@@ -20,7 +20,7 @@ This repository packages the `skill-harness` OpenClaw plugin. The SDK entry and 
 ## Upstream tracking & provenance
 
 Skill Harness is an original standalone plugin with no upstream plugin fork.
-The package compatibility pins and development checks target OpenClaw `2026.12.18`.
+The package compatibility pins and development checks target the [OpenClaw `2026.12.21` SDK](https://github.com/openclaw/openclaw/tree/65b513ad40242d1357f02104f3d2a30d1681f6d6/src/plugin-sdk).
 Its managed QMD indexes use the project-maintained `@wei840222/qmd` package
 pinned to `2026.11.10` in `package.json`. The
 [npm release metadata](https://registry.npmjs.org/@wei840222%2Fqmd/2026.11.10)
