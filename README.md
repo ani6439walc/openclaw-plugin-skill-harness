@@ -5,6 +5,8 @@
 
 Skill Harness helps OpenClaw agents find and load the workflows relevant to a request. It searches each agent's visible skill library, considers documented relationships between skills, and adds short descriptions to the prompt. The agent can then open the full instructions through `skill_view`.
 
+This release targets OpenClaw `2026.12.21` and keeps the `@wei840222/qmd` pin at `2026.11.10`.
+
 Skills remain ordinary files. An optional background reviewer reads skill documents in light of completed turns and proposes changes to a private relation graph.
 
 ## Why this project exists
