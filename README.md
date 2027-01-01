@@ -5,7 +5,7 @@
 
 Skill Harness helps OpenClaw agents find and load the workflows relevant to a request. It searches each agent's visible skill library, considers documented relationships between skills, and adds short descriptions to the prompt. The agent can then open the full instructions through `skill_view`.
 
-This release targets OpenClaw `2026.12.21` at SDK baseline [`65b513ad40242d1357f02104f3d2a30d1681f6d6`](https://github.com/openclaw/openclaw/tree/65b513ad40242d1357f02104f3d2a30d1681f6d6/src/plugin-sdk). Skill Harness keeps `@wei840222/qmd` pinned to `2026.11.10` because it uses QMD's library API and the newer upstream change affects MCP HTTP streaming. See [upstream tracking and provenance](AGENTS.md#upstream-tracking--provenance).
+This release targets OpenClaw `2026.12.27` at SDK baseline [`b93f6a2acf78c6d9ade22814545d6303f463cdae`](https://github.com/openclaw/openclaw/tree/b93f6a2acf78c6d9ade22814545d6303f463cdae/src/plugin-sdk). Skill Harness keeps `@wei840222/qmd` pinned to `2026.11.10` because it uses QMD's library API and the newer upstream change affects MCP HTTP streaming. See [upstream tracking and provenance](AGENTS.md#upstream-tracking--provenance).
 
 Skills remain ordinary files. An optional background reviewer reads skill documents in light of completed turns and proposes changes to a private relation graph.
 
@@ -93,7 +93,7 @@ The reviewer works with staged snapshots in a temporary workspace. It receives r
 
 ## Installation and setup
 
-Use OpenClaw **2026.12.21**, Node.js **26.12.1 or later**, and the pnpm version declared in [package.json](package.json). `package.json#openclaw.compat.minGatewayVersion` specifies the minimum compatible Gateway and the package pins its peer dependency to this release. Development CI uses Node.js 26.
+Use OpenClaw **2026.12.27**, Node.js **26.12.1 or later**, and the pnpm version declared in [package.json](package.json). `package.json#openclaw.compat.minGatewayVersion` specifies the minimum compatible Gateway and the package pins its peer dependency to this release. Development CI uses Node.js 26.
 
 ### Upgrade an existing installation
 
