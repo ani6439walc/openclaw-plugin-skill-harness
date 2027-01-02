@@ -502,3 +502,11 @@ Settled lifecycle diagnostics use `safeErrorClassification()` and emit only fixe
 QMD uses configured remote providers only; preserve BM25, CJK, AST, CLI and MCP and remote provider ordering. The attempt-scoped `agent_end` hook captures durable metadata and flushes staged tool results. Only the execution owner’s settled lifecycle event (`api.agent.events.registerAgentEventSubscription`, `executionSettled === true` and not yielded-waiting) closes the turn and starts statistics and Review preparation. Review execution loads after enabled/trigger checks and must recheck lifecycle cancellation, disposal and the originating turn after asynchronous preparation. Pipeline events stay synchronous. Keep operation diagnostics name-free.
 
 Validate the flat package using a clean build, isolated plugin loader check and dry pack. Check that `dist/index.js` is present and that nested `dist/src/`, maps and retired scripts are absent. Keep deployment observations in the private project notes.
+
+## Prompt cache invariants
+
+Follow OpenClaw `2026.12.27` `docs/plugins/hooks/prompt-and-session.md` and `docs/reference/prompt-caching.md` for all context injection (`before_prompt_build` and the v1 contributor):
+
+- **Static system prompt only**: `before_prompt_build` (`systemPrompt`, `prependSystemContext`, `appendSystemContext`) and Context Engine `assemble()` (`systemPromptAddition`) may hold only session-static rules (such as the static working set). Per-turn dynamic context (memory recall, environment hints, live state, timestamps, dynamic skill routing) must use `prependContext` or `appendContext`.
+- **Append-only history**: Context Engine / message-array handling must never mutate in place (e.g., overwriting with a fresh `Date.now()`) or delete previously sent messages (e.g., `dropMarked()`), except at rebuild boundaries (compaction, `/new`, `/reset`), to avoid non-compaction `historyRewrite` invalidating the prefix cache.
+- **Prefix-stability tests**: New or modified context-injecting behavior must include unit tests verifying prefix stability (no non-compaction `historyRewrite`).
